@@ -83,6 +83,27 @@ def test_only_adjacent_context_is_checked_for_a_speaker_change():
     assert c.tick(19, False)["text"] == "下一关。你看看。到哪儿了"
 
 
+def test_partial_lookback_retains_in_range_words_from_continuous_speech():
+    c = buffered()
+    text = "太早了。这里有两扇门。"
+    stamps = ((1., 0), (2., 1), (3., 2), (3.3, 3), (5., 4), (5.3, 5), (5.6, 6), (6., 7))
+    c.decide(text, 1, 8, score=.71, words=stamps)
+    c.tick(12.2, False)
+    c.tick(13.4, False)
+    c.decide("小祥", 14, 15, True, score=.75, heard_at=14.5)
+    c.decide("往哪走？", 16, 18, score=.7)
+    assert c.tick(20, False) == {"kind": "wake", "text": "…这里有两扇门。往哪走？"}
+    assert not c.buffer.past
+
+
+def test_unknown_alignment_and_expired_prefix_are_not_guessed_or_replayed():
+    c = buffered()
+    c.decide("太早了", 1, 6, words=((1., 0), (3., 1), (5., 2)))
+    c.decide("已经  改写", 3, 8, words=((3., 0), (7., 5)))
+    c.decide("小祥，继续说", 16, 17, True)
+    assert c.tick(19, False)["text"] == "继续说"
+
+
 def test_single_name_arms_followup_or_uses_recent_question():
     c = buffered()
     c.decide("小祥。", 1, 2, True)
@@ -218,6 +239,17 @@ def test_timing_survives_interruption_but_does_not_reuse_previous_audio(monkeypa
     assert ("语音播报未确认完成" in caplog.text) == wrote
     assert ("语音播报未开始" in caplog.text) != wrote
     assert "语音播报已完成" not in caplog.text and "不写入日志" not in caplog.text
+
+
+def test_task_result_is_distinct_from_initial_voice_ack(monkeypatch):
+    voice = desktop(monkeypatch).voice
+    saved, spoken = [], []
+    voice._record = lambda *args: saved.append(args)
+    voice.speech = NS(speak=lambda text, active, first: spoken.append(text) or True)
+    assert voice._play_reply({"id": "one", "reply_to": "wake", "text": "我去看看"}, 3, lambda: True)
+    assert voice._play_reply({"id": "two", "task_for": "wake", "text": "查到了"}, 8, lambda: True)
+    assert spoken == ["我去看看", "查到了"]
+    assert saved == [("assistant", "我去看看", "wake", ""), ("assistant", "查到了", "two", "语音任务结果")]
 
 
 def test_send_failure_labelled_and_filtered_not_saved(monkeypatch):

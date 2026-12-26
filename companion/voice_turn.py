@@ -137,6 +137,29 @@ def _join(parts):
     return result
 
 
+@dataclass(frozen=True)
+class _Previous:
+    start: float
+    text: str
+    score: float | None
+    words: tuple
+
+    def since(self, cutoff):
+        if self.start >= cutoff:
+            return self
+        # Don't lose a long, continuous utterance because just its beginning
+        # fell out of the window. Never guess offsets for unaligned ASR.
+        for n, (at, pos) in enumerate(self.words):
+            if at >= cutoff and self.text[pos].isalnum():
+                tail = self.text[pos:]
+                if not safe_piece(tail):
+                    return None
+                # A clipped fragment is not an intact device instruction.
+                offsets = tuple((t, i - pos + 1) for t, i in self.words[n:])
+                return _Previous(at, "…" + tail, self.score, offsets)
+        return None
+
+
 class TurnBuffer:
     """Keep recent verified clauses in RAM. Commit one turn only after quiet."""
 
@@ -160,16 +183,20 @@ class TurnBuffer:
 
     def focus(self, score):
         self.anchor = score
-        self.past = deque((row for row in self.past if self.related(row[2])), maxlen=16)
+        self.past = deque((row for row in self.past if self.related(row.score)), maxlen=16)
 
     def expire(self, at):
-        while self.past and self.past[0][0] < at - self.lookback:
-            self.past.popleft()
+        cutoff = at - self.lookback
+        while self.past and self.past[0].start < cutoff:
+            keep = self.past.popleft().since(cutoff)
+            if keep:
+                self.past.appendleft(keep)
+                break
 
-    def remember(self, text, started, score=None):
+    def remember(self, text, started, score=None, words=()):
         if self.lookback and safe_piece(text) and len(text) <= 300:
             self.expire(started)
-            self.past.append((started, text, score))
+            self.past.append(_Previous(started, text, score, words))
 
     def begin(self, kind, called, ended):
         self.expire(called)
@@ -194,7 +221,7 @@ class TurnBuffer:
             return None
         if speaking or now - self.end < self.pause:
             return None
-        history = [t for _, t, _ in self.past]
+        history = [row.text for row in self.past]
         text = _join(history + self.body)
         while len(text) > 300 and history:
             history.pop(0)

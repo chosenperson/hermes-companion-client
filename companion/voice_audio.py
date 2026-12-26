@@ -82,9 +82,12 @@ class Conversation:
             self.kind, self.until = "", 0
         return result
 
-    def decide(self, text, started, now, keyword=False, *, ended=None, score=None, heard_at=None):
+    def decide(self, text, started, now, keyword=False, *, ended=None, score=None, heard_at=None, words=()):
         self.name_ended = None
-        text = re.sub(r"\s+", " ", text).strip()
+        normalized = re.sub(r"\s+", " ", text).strip()
+        if normalized != text:
+            words = ()
+        text = normalized
         ended = now if ended is None else ended
         window = self.kind if self.pending or started <= self.until else ""
         confirmed = heard_at is not None and not window
@@ -101,7 +104,7 @@ class Conversation:
                 if re.sub(r"\W+", "", text) in CANCEL:
                     self.buffer.clear()
                 elif text and text.strip(TRIM) and safe_piece(text):
-                    self.buffer.remember(text, started, score)
+                    self.buffer.remember(text, started, score, words)
             return None
         if self.buffer:
             if not self.pending:
@@ -115,10 +118,11 @@ class Conversation:
                     self.buffer.end = ended
                     return None
                 if self.buffer and not window:
-                    self.buffer.expire(started)
+                    called = heard_at if confirmed else started
+                    self.buffer.expire(called)
                     if self.buffer.past:
                         self.kind = "wake"
-                        self.buffer.begin("wake", started, ended)
+                        self.buffer.begin("wake", called, ended)
                         return None
                 self.kind, self.until = window or "wake", now + self.seconds
                 self.name_ended = ended
@@ -178,9 +182,12 @@ class Speech:
             except Exception:
                 logging.getLogger("companion").warning("实时唤醒提示不可用，改在断句后提示")
         config = so.VadModelConfig()
+        # Look for a shorter natural break in long speech well before the
+        # 16 s speaker-model limit. Only TurnBuffer decides when to send.
         config.silero_vad = so.SileroVadModelConfig(
             model=str(root / "silero_vad.onnx"), threshold=0.46, window_size=BLOCK,
-            min_speech_duration=0.16, min_silence_duration=0.72, max_speech_duration=18)
+            min_speech_duration=0.16, min_silence_duration=0.72,
+            max_speech_duration=7.5 if cfg.get("end_silence_seconds") else 14)
         config.sample_rate = RATE
         self.vad = so.VoiceActivityDetector(config, buffer_size_in_seconds=24)
         self.dialog = Conversation(cfg.get("reply_seconds", 5), lookback=cfg.get("context_seconds", 0),
@@ -202,6 +209,7 @@ class Speech:
         self.wake_signal = False
         self._previewed = False
         self._hit_sample = None
+        self._word_times = ()
         self._streams = None
         self.last_end = None
 
@@ -233,13 +241,15 @@ class Speech:
                 onset = result.timestamps[0] - lead / RATE
                 self._hit_sample = self._stream_base + round(onset * RATE)
                 self._streams = []
-                if onset > self._onset_limit:
-                    # Defer mid-sentence mentions and quotations until we
-                    # have the whole utterance and a full speaker check.
-                    return
                 part = np.concatenate(self._raw)
                 check = self.guard.match(part)
                 if check.passed and check.speakers == 1 and not check.mixed:
+                    if onset > self._onset_limit:
+                        # For a mid-sentence call check the preceding words
+                        # before playing a cue. Defer uncertain cases.
+                        partial = address(self.transcribe(part))
+                        if not partial or not partial.strong:
+                            return
                     self._previewed = self.wake_signal = True
                 return
 
@@ -260,7 +270,22 @@ class Speech:
         stream = self.asr.create_stream()
         stream.accept_waveform(RATE, samples)
         self.asr.decode_stream(stream)
-        return stream.result.text.strip()
+        result = stream.result
+        text = result.text.strip()
+        self._word_times = ()
+        if len(samples) >= 3.5 * RATE and self.dialog.buffer and not self.dialog.pending:
+            # Preserve exact word boundaries for a long phrase straddling the
+            # lookback. ITN can change the spelling, so never infer indices.
+            tokens, times = getattr(result, "tokens", ()), getattr(result, "timestamps", ())
+            if len(tokens) == len(times) and "".join(tokens) == text:
+                offset = 0
+                offsets = []
+                for token, stamp in zip(tokens, times):
+                    if token and 0 <= stamp <= len(samples) / RATE:
+                        offsets.append((stamp, offset))
+                    offset += len(token)
+                self._word_times = tuple(offsets)
+        return text
 
     def feed(self, samples, now):
         # Amplify quiet blocks only for VAD. Match and decode the original
@@ -273,6 +298,10 @@ class Speech:
             self._count += len(samples)
             samples, self._peak = gain_for_detection(samples, self._peak)
         self.vad.accept_waveform(samples)
+        if self.dialog.buffer and len(self._raw) > 13 * RATE // BLOCK and self.vad.empty():
+            # Some continuous audio has no gap even after the VAD shortens
+            # its silence requirement. End the local analysis chunk only.
+            self.vad.flush()
         if self.vad.empty():
             speaking = self.vad.is_speech_detected()
             if (speaking and getattr(self, "preview_kws", None) is not None
@@ -312,6 +341,8 @@ class Speech:
                 ended = now - (self._count - end) / RATE
                 pre = min(4 * BLOCK, offset - first)
                 data = np.concatenate(self._raw)[offset - first - pre:end - first + 5 * BLOCK].copy()
+        while len(self._raw) > 20:
+            self._raw.popleft()
         listening = self.dialog.pending or started <= self.dialog.until
         answer = self._recognize(data, started, now, pre, ended=ended)
         if (not self._previewed and not listening and
@@ -365,7 +396,11 @@ class Speech:
         window = self.dialog.pending or (self.dialog.kind and started <= self.dialog.until)
         # Only the verified person's speech can supply either the name or
         # the body. Don't let a TV line trigger an unrelated owner reply.
+        self._word_times = ()
         text = match.transcribe(data, self.transcribe)
+        words = () if match.spans else tuple(
+            (started - pre / RATE + stamp, pos) for stamp, pos in self._word_times)
+        self._word_times = ()
         # Keep a streaming hit for one segment only. The second pass verifies
         # the speaker again but need not re-spell the name or match KWS twice.
         # Mixed speech still needs the call inside an isolated owner span.
@@ -392,7 +427,7 @@ class Speech:
         triggered = bool(call) and (heard_at is not None or call.strong or (window and call.in_reply) or any(
             self.keyword(part) or self.keyword(part, lead=6400) for part in match.parts(data)))
         answer = self.dialog.decide(text, started, now, triggered, ended=ended, score=match.score,
-                                    heard_at=heard_at)
+                                    heard_at=heard_at, words=words)
         if answer or self.dialog.pending:
             self.last_end = self.dialog.buffer.end if self.dialog.pending else (now if ended is None else ended)
             self.feedback = ""

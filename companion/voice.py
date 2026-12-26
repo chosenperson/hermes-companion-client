@@ -362,9 +362,11 @@ class Voice:
         return True
 
     def _play_reply(self, event, arrival, active, fallback=""):
-        turn = str(event.get("reply_to") or fallback)
+        # A background result gets its own history entry after the initial acknowledgment.
+        is_result = bool(event.get("task_for"))
+        turn = "" if is_result else str(event.get("reply_to") or fallback)
         timing = self.waiting.pop(turn, None)
-        detail = ""
+        detail = "语音任务结果" if is_result else ""
         if timing:
             ended, started, ack = timing
             detail = f"停顿和本机处理 {started-ended:.1f} 秒 · 提交 {ack-started:.1f} 秒 · 等回复 {arrival-ack:.1f} 秒"
