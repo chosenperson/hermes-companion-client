@@ -111,6 +111,137 @@ def test_only_local_voice_signal_is_attenuated(rig):
     assert "playback_gain" not in str(rig.calls[0][2]["json"])
 
 
+def test_cached_pcm_uses_first_write_and_drains_without_key_or_http(rig, monkeypatch):
+    rig.cfg["tts"].update(sample_rate=16000, output_device=7)
+    del rig.cfg["tts"]["key_file"]
+    player = online_tts.OnlineTTS(rig.cfg)
+    key = Mock(side_effect=AssertionError("Unexpected key access"))
+    monkeypatch.setattr(online_tts, "_key", key)
+    monkeypatch.setattr(online_tts, "time", SimpleNamespace(
+        monotonic=lambda: 12.5 if rig.output.start.called and not rig.output.write.called else 15.0))
+    pcm = b"ab" * (player.rate * 3)
+    assert player.play_pcm(pcm, lambda: True)
+    assert player.first_audio_at == 12.5
+    assert rig.audio() == pcm and rig.output.write.call_count == 60
+    rig.speaker.assert_called_once_with(samplerate=16000, channels=1, dtype="int16",
+                                        latency="low", device=7)
+    rig.output.stop.assert_called_once_with(ignore_errors=False)
+    rig.output.abort.assert_not_called()
+    rig.output.close.assert_called_once()
+    assert not player.play_pcm(pcm, lambda: False)
+    assert player.first_audio_at is None
+    key.assert_not_called()
+    assert not rig.calls
+
+
+@pytest.mark.parametrize("length", [0, 3, 16000 * 2 * 3 + 2])
+def test_cached_pcm_rejects_invalid_lengths_before_playback(rig, length):
+    rig.cfg["tts"]["sample_rate"] = 16000
+    player = online_tts.OnlineTTS(rig.cfg)
+    player.first_audio_at = 10.0
+    assert not player.play_pcm(bytes(length), lambda: True)
+    assert player.first_audio_at is None
+    rig.speaker.assert_not_called()
+    assert not rig.calls
+
+
+@pytest.mark.parametrize("failure", ["cancel", "write", "drain"])
+def test_cached_pcm_aborts_on_cancellation_or_output_failure(rig, failure):
+    if failure == "write":
+        rig.output.write.side_effect = OSError("offline")
+    if failure == "drain":
+        rig.output.stop.side_effect = OSError("offline")
+    assert not rig.player.play_pcm(b"ab" * 2400, lambda: failure != "cancel" or not rig.output.write.called)
+    assert (rig.player.first_audio_at is None) == (failure == "write")
+    assert rig.output.write.call_count == (2 if failure == "drain" else 1)
+    assert rig.output.stop.called == (failure == "drain")
+    rig.output.abort.assert_called_once()
+    rig.output.close.assert_called_once()
+    assert not rig.calls
+
+
+def test_synthesize_clip_returns_raw_audio_and_cached_play_applies_gain_once(rig):
+    import struct
+    pytest.importorskip("numpy")
+    rig.cfg["tts"].update(playback_gain=0.5, speed=1.1, language_boost="Chinese")
+    player = online_tts.OnlineTTS(rig.cfg)
+    raw = struct.pack("<3h", -1000, 0, 1000)
+    rig.lines = [packet(raw[:3]), packet(raw[3:]), packet(raw, 2)]
+    clip = player.synthesize_clip("甲")
+    assert type(clip) is bytes and clip == raw
+    assert player.first_audio_at is None
+    rig.speaker.assert_not_called()
+    assert len(rig.calls) == 1
+    request = rig.calls[0][2]
+    assert request["timeout"] == (4, online_tts._GAP_TIMEOUT)
+    assert request["json"]["voice_setting"] == {"voice_id": "mock", "speed": 1.1}
+    assert request["json"]["language_boost"] == "Chinese"
+    assert request["json"]["stream_options"] == {"exclude_aggregated_audio": True}
+    assert player.play_pcm(clip, lambda: True)
+    assert struct.unpack("<3h", rig.audio()) == (-500, 0, 500)
+    assert len(rig.calls) == 1
+
+
+def test_clip_limit_is_five_seconds_across_chunks_at_configured_rate(rig):
+    rig.cfg["tts"]["sample_rate"] = 8000
+    player = online_tts.OnlineTTS(rig.cfg)
+    raw = b"ab" * (player.rate * 5)
+    rig.lines = [packet(raw), packet(status=2)]
+    assert player.synthesize_clip("甲") == raw
+    rig.lines = [packet(raw), packet(b"cd", 2)]
+    with pytest.raises(ValueError, match="too long"):
+        player.synthesize_clip("乙")
+    assert len(rig.calls) == 2
+    rig.speaker.assert_not_called()
+
+
+@pytest.mark.parametrize("lines", [
+    [packet(status=2)], [packet(b"abc", 2)], [packet(b"ab")],
+    [packet(b"ab", 2, base_resp={"status_code": 123, "status_msg": "private-error"})],
+])
+def test_clip_rejects_invalid_or_partial_audio_privately_without_retry(rig, lines, caplog):
+    rig.lines = lines
+    with pytest.raises((ValueError, RuntimeError)) as error:
+        rig.player.synthesize_clip("private-text")
+    assert len(rig.calls) == 1
+    for secret in ("private-text", "private-error", "fake-value"):
+        assert secret not in caplog.text and secret not in str(error.value)
+    rig.speaker.assert_not_called()
+
+
+def test_clip_rejects_empty_text_and_http_failure(rig):
+    with pytest.raises(ValueError):
+        rig.player.synthesize_clip("   ")
+    assert not rig.calls
+    rig.code = 503
+    with pytest.raises(RuntimeError):
+        rig.player.synthesize_clip("甲")
+    assert len(rig.calls) == 1
+    rig.speaker.assert_not_called()
+
+
+@pytest.mark.parametrize("first_packet", [True, False])
+def test_clip_timeout_ignores_keepalive_and_returns_no_partial_clip(rig, monkeypatch, first_packet):
+    release = threading.Event()
+    monkeypatch.setattr(online_tts, "_GAP_TIMEOUT", 0.05)
+
+    def delayed(chunk_size):
+        if not first_packet:
+            yield packet(b"ab")
+        while not release.wait(timeout=0.01):
+            yield b": keepalive"
+        yield packet(b"cd", 2)
+
+    rig.lines = delayed
+    try:
+        with pytest.raises(TimeoutError):
+            rig.player.synthesize_clip("甲")
+        assert len(rig.calls) == 1
+        rig.speaker.assert_not_called()
+    finally:
+        release.set()
+
+
 @pytest.mark.parametrize("level", [0, -0.1, 1.5, float("nan")])
 def test_only_safe_attenuation_allowed(rig, level):
     rig.cfg["tts"]["playback_gain"] = level

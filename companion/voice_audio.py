@@ -49,6 +49,7 @@ class Conversation:
             self.buffer.clear()
         self.until = 0
         self.kind = ""
+        self.name_ended = None
         self.last_spoken = ""
 
     def played(self, text, now):
@@ -59,6 +60,13 @@ class Conversation:
     @property
     def pending(self):
         return bool(self.buffer and self.buffer.kind)
+
+    def name_due(self, now, speaking):
+        """A short gap can be the middle of a sentence. Never talk over its next clause."""
+        if self.name_ended is None or now - self.name_ended < 1.50:
+            return False
+        self.name_ended = None
+        return not speaking and not self.pending and bool(self.kind) and now < self.until
 
     def tick(self, now, speaking):
         if not self.buffer:
@@ -72,6 +80,7 @@ class Conversation:
         return result
 
     def decide(self, text, started, now, keyword=False, *, ended=None, score=None):
+        self.name_ended = None
         text = re.sub(r"\s+", " ", text).strip()
         ended = now if ended is None else ended
         window = self.kind if self.pending or started <= self.until else ""
@@ -106,6 +115,7 @@ class Conversation:
                         self.buffer.begin("wake", started, ended)
                         return None
                 self.kind, self.until = window or "wake", now + self.seconds
+                self.name_ended = ended
                 return None
         if re.fullmatch(r"(?:在吗[\s，、。！？,.!?…]*){2,}(?:呃[。.]?)?", text):
             text = "在吗？"

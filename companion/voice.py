@@ -127,6 +127,14 @@ class Voice:
         self.trial_status = ""
         self.trial_block = ""
         self.retry_at = 0.
+        self.cues = None
+        if self.cfg.get("feedback_file"):
+            try:
+                from .voice_feedback import Feedback
+                self.cues = Feedback(self.cfg)
+                log.info("本机语音反馈已就绪（%d 条短提示）", len(self.cues.clips))
+            except Exception as exc:
+                log.warning("语音反馈不可用，继续陪玩：%s", type(exc).__name__)
 
     def start(self):
         for name, fn in (("voice-down", self.poll), ("voice-up", self.send), ("voice-local", self.run)):
@@ -235,6 +243,49 @@ class Voice:
             pass
         log.warning("本机语音记录暂时不可写")
 
+    def _name_due(self, mic, speech):
+        if not self.cues or speech.dialog.name_ended is None:
+            return False
+        # Consume samples queued during speaker verification before deciding
+        # whether the caller has already started the next word.
+        backlog = getattr(mic, "queue", None)
+        if backlog is not None and backlog.qsize() > 2:
+            return False
+        return speech.dialog.name_due(time.monotonic(), speech.vad.is_speech_detected())
+
+    def _feedback(self, name, active, triggered):
+        """Called only on the audio thread, after leaving the input device."""
+        if not self.cues or not active():
+            return False
+        try:
+            played = self.cues.play(name, active)
+            if played:
+                first = self.cues.output.first_audio_at
+                if first is not None:
+                    log.info("语音反馈（%s）触发到首音 %.2fs", name, first - triggered)
+            return played
+        except Exception as exc:
+            log.warning("语音反馈播放失败：%s", type(exc).__name__)
+            return False
+        finally:
+            # Keep the dialogue state but never treat an acknowledgement as
+            # the partner's answer. Only a name alone arms another five seconds.
+            self.stop.wait(.08)
+            self.speech.reset_audio()
+            if name == "name" and active():
+                self.speech.dialog.until = time.monotonic() + self.speech.dialog.seconds
+
+    def _trial_submit(self, link, message, ended, active):
+        if not self.cues:
+            return self._submit(link, message, ended)
+        from concurrent.futures import ThreadPoolExecutor
+        from .voice_feedback import phrase_for
+        triggered = time.monotonic()
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="voice-trial-send") as worker:
+            result = worker.submit(self._submit, link, message, ended)
+            self._feedback(phrase_for(message["text"]), active, triggered)
+            return result.result()
+
     def _submit(self, link, message, ended):
         started = time.monotonic()
         turn = message["id"]
@@ -334,17 +385,25 @@ class Voice:
         self.trial_status = "等你接话"
         until = speech.dialog.until
         answer = None
-        with Microphone(self.cfg) as mic:
-            while active() and speech.dialog.kind == "reply":
-                samples, lost = mic.read()
-                if lost:
-                    return "录音中断"
-                now = time.monotonic()
-                answer = speech.feed(samples, now)
-                if answer or now >= until + 17:
-                    break
-                if now >= speech.dialog.until + .32 and not speech.dialog.pending and not speech.vad.is_speech_detected():
-                    break
+        while active():
+            respond_to_name = False
+            with Microphone(self.cfg) as mic:
+                while active() and speech.dialog.kind == "reply":
+                    samples, lost = mic.read()
+                    if lost:
+                        return "录音中断"
+                    now = time.monotonic()
+                    answer = speech.feed(samples, now)
+                    if answer or now >= until + 17:
+                        break
+                    if now >= speech.dialog.until + .32 and not speech.dialog.pending and not speech.vad.is_speech_detected():
+                        break
+                    if self._name_due(mic, speech):
+                        respond_to_name = True
+                        break
+            if not respond_to_name:
+                break
+            self._feedback("name", active, now)
         if not active():
             return self.trial_block or "已取消"
         if not answer or answer["kind"] != "reply":
@@ -354,7 +413,7 @@ class Voice:
             return "声纹不可用，未发送"
         self.trial_status = "发送中"
         turn = uuid.uuid4().hex
-        if not self._submit(link, dict(answer, id=turn), getattr(speech, "last_end", None)):
+        if not self._trial_submit(link, dict(answer, id=turn), getattr(speech, "last_end", None), active):
             return "已滤除背景声"
         receiving = True
         self.trial_status = "已提交，等回复"
@@ -412,8 +471,20 @@ class Voice:
                 result = self.speech.feed(samples, time.monotonic())
                 if (result and self.active(epoch) and foreground().title != "陪玩 · 语音记录"
                         and not self.outgoing.full()):
-                    self.outgoing.put_nowait((epoch, time.monotonic(), dict(result, id=uuid.uuid4().hex),
+                    triggered = time.monotonic()
+                    self.outgoing.put_nowait((epoch, triggered, dict(result, id=uuid.uuid4().hex),
                                               self.speech.last_end))
+                    if self.cues:
+                        from .voice_feedback import phrase_for
+                        name = phrase_for(result["text"])
+                        break
+                elif self._name_due(mic, self.speech):
+                    name, triggered = "name", time.monotonic()
+                    break
+        if self.incoming.empty():
+            self.status = "回应唤醒" if name == "name" else "确认听到"
+            self._feedback(name, lambda: self.active(epoch) and foreground().title != "陪玩 · 语音记录",
+                           triggered)
 
     def run(self):
         engaged = False

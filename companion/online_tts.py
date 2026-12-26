@@ -7,6 +7,7 @@ import logging
 import queue
 import threading
 import time
+from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -72,7 +73,7 @@ def _audio(response, rate, cancelled):
 
 
 class OnlineTTS:
-    """Use the voice section of the client config and fetch the credential at playback."""
+    """Use the voice section of the client config and fetch credentials only for synthesis."""
 
     def __init__(self, cfg):
         self.opts = cfg["tts"]
@@ -133,39 +134,69 @@ class OnlineTTS:
             log.warning("联网语音合成失败：%s", type(exc).__name__)
             put(False)
 
-    def play(self, text, active) -> bool:
-        """Interruptible even while HTTP waits. Only a fully drained utterance opens the mic."""
-        self.first_audio_at = None
-        if not text.strip() or not active():
-            return False
-        import sounddevice as sd
-
+    def _stream(self, text, active):
+        """Yield PCM with the same first-packet and inter-packet limits for both consumers."""
         chunks = queue.Queue(maxsize=12)
         cancelled = threading.Event()
-        output = None
-        drained = False
         try:
             threading.Thread(target=self._receive, args=(text, chunks, cancelled),
                              name="voice-tts", daemon=True).start()
             deadline = time.monotonic() + _GAP_TIMEOUT
-            block = self.rate // 20 * 2  # 50 ms, single channel signed 16-bit PCM
-            remainder = b""
             while active():
                 try:
                     item = chunks.get(timeout=0.05)
                 except queue.Empty:
                     if time.monotonic() >= deadline:
-                        log.warning("等待语音合成超时")
-                        return False
+                        raise TimeoutError("TTS stream timed out") from None
                     continue
                 if item is False:
-                    return False
+                    raise RuntimeError("TTS synthesis failed")
                 if item is True:
-                    if output is None or remainder or not active():
-                        return False
-                    output.stop(ignore_errors=False)
-                    drained = True
-                    return bool(active())
+                    return
+                yield item
+                deadline = time.monotonic() + _GAP_TIMEOUT
+            raise InterruptedError("Playback cancelled")
+        finally:
+            cancelled.set()
+
+    def synthesize_clip(self, text: str) -> bytes:
+        """Synthesize up to five seconds of unscaled mono int16 PCM in memory."""
+        if not text.strip():
+            raise ValueError("Empty TTS text")
+        clip = bytearray()
+        with closing(self._stream(text, lambda: True)) as chunks:
+            for pcm in chunks:
+                if len(clip) + len(pcm) > self.rate * 2 * 5:
+                    raise ValueError("TTS clip too long")
+                clip.extend(pcm)
+        if not clip or len(clip) % 2:
+            raise ValueError("Invalid TTS clip")
+        return bytes(clip)
+
+    def play(self, text, active) -> bool:
+        """Interruptible even while HTTP waits. Only a fully drained utterance opens the mic."""
+        self.first_audio_at = None
+        if not text.strip() or not active():
+            return False
+        with closing(self._stream(text, active)) as chunks:
+            return self._play_chunks(chunks, active)
+
+    def play_pcm(self, pcm: bytes, active) -> bool:
+        """Play a cached mono int16 cue at the configured rate, without a network request."""
+        self.first_audio_at = None
+        if not pcm or len(pcm) % 2 or len(pcm) > self.rate * 2 * 3 or not active():
+            return False
+        return self._play_chunks((pcm,), active)
+
+    def _play_chunks(self, chunks, active) -> bool:
+        output = None
+        drained = False
+        try:
+            import sounddevice as sd
+
+            block = self.rate // 20 * 2  # 50 ms, single channel signed 16-bit PCM
+            remainder = b""
+            for item in chunks:
                 pcm = remainder + item
                 size = len(pcm) // 2 * 2
                 remainder = pcm[size:]
@@ -190,13 +221,17 @@ class OnlineTTS:
                     output.write(chunk)
                     if started is not None:
                         self.first_audio_at = started
-                deadline = time.monotonic() + _GAP_TIMEOUT
+            if output is None or remainder or not active():
+                return False
+            output.stop(ignore_errors=False)
+            drained = True
+            return bool(active())
+        except InterruptedError:
             return False
         except Exception as exc:
-            log.warning("语音输出失败：%s", type(exc).__name__)
+            log.warning("语音播报失败：%s", type(exc).__name__)
             return False
         finally:
-            cancelled.set()
             if output is not None:
                 try:
                     if not drained:
