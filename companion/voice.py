@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 
 import requests
 
-from .capture import foreground, idle_seconds, is_locked, is_transient_window
+from .capture import foreground, idle_seconds, is_locked, is_shell_surface, is_transient_window
 from .logic import looks_like_game, process_allowed
 from .voice_audio import Speech
 
@@ -54,16 +54,43 @@ class Link:
         return True
 
 
-def allowed(app, fg, manual):
+def _trial_tray(fg):
+    """The taskbar may keep focus after clicking a tray command on Windows."""
+    process = fg.process.casefold()
+    if process in {"explorer.exe", "shellexperiencehost.exe"}:
+        return is_shell_surface(fg)
+    return (process in {"pythonw.exe", "python.exe", "hermes-companion.exe"}
+            and fg.window_class.startswith("hermes-companion")
+            and fg.window_class.endswith("SystemTrayIcon"))
+
+
+_NO_FOCUS = "暂时没有活动窗口"
+_MENU = "请收起菜单并切回普通窗口"
+
+
+def _window_block(app, fg, *, trial=False):
     if app.paused or app._stop.is_set() or not app.state.get("enabled"):
-        return False
+        return "陪玩暂停或已关闭"
     cfg = app.config
-    if (is_locked(fg) or is_transient_window(fg) or fg.title == "陪玩 · 声纹设置"
-            or not process_allowed(fg.process, cfg["allow_processes"], cfg["deny_processes"])
-            or idle_seconds() >= float((app.state.get("client") or {}).get("daily_idle_s", 300))):
+    if is_locked(fg):
+        return "电脑已锁定" if fg.process else _NO_FOCUS
+    if fg.title == "陪玩 · 声纹设置":
+        return "请关闭声纹设置"
+    if not process_allowed(fg.process, cfg["allow_processes"], cfg["deny_processes"]):
+        return "隐私窗口，请切回普通窗口"
+    if is_transient_window(fg) and not (trial and _trial_tray(fg)):
+        return _MENU
+    if idle_seconds() >= float((app.state.get("client") or {}).get("daily_idle_s", 300)):
+        return "电脑处于空闲状态"
+    return ""
+
+
+def allowed(app, fg, manual):
+    if _window_block(app, fg):
         return False
     if manual:
         return True
+    cfg = app.config
     bounds = app.voice.bounds
     if not bounds or not fg.rect:
         return False
@@ -92,6 +119,7 @@ class Voice:
         self.stop = app._stop
         self.trial = None
         self.trial_status = ""
+        self.trial_block = ""
 
     def start(self):
         for name, fn in (("voice-down", self.poll), ("voice-up", self.send), ("voice-local", self.run)):
@@ -127,17 +155,25 @@ class Voice:
     def eligible(self, trial=False):
         if trial != (self.trial is not None):
             return False
-        if not self.enabled or self.stop.is_set() or self.app.paused or not self.app.state.get("enabled"):
+        if not self.enabled or self.stop.is_set():
             return False
         try:
-            if not allowed(self.app, foreground(), self.manual or trial):
+            if trial:
+                self.trial_block = _window_block(self.app, foreground(), trial=True)
+                if self.trial_block:
+                    return False
+            elif self.app.paused or not self.app.state.get("enabled") or not allowed(self.app, foreground(), self.manual):
                 return False
             if self.cfg.get("profile_file"):
                 from .voiceprint import _setup_running
                 if _setup_running(self.cfg["profile_file"]):
+                    if trial:
+                        self.trial_block = "请关闭声纹设置"
                     return False
             return True
         except Exception:
+            if trial:
+                self.trial_block = "窗口或声纹状态检查失败"
             return False
 
     def active(self, generation):
@@ -205,28 +241,37 @@ class Voice:
         def active():
             return self.generation == epoch and self.eligible(trial=True)
 
-        # A menu is a transient window. Allow it to close before checking privacy.
-        for _ in range(12):
-            if active() or self.generation != epoch or self.stop.wait(.1):
-                break
-        if not active():
-            return "请回普通窗口后重试"
+        def ready_to_play():
+            # Focus may move again during model loading or an HTTPS request.
+            # Wait only before the cue, never resume an interrupted recording.
+            for _ in range(40):
+                if active():
+                    return True
+                if self.generation != epoch or self.trial_block not in (_MENU, _NO_FOCUS) or self.stop.wait(.1):
+                    return False
+            return False
+
+        if not ready_to_play():
+            return self.trial_block or "已取消"
         if self.speech is None:
             self.speech = Speech(self.cfg)
         speech = self.speech
         if not speech.guard.ready():
             return "请先录入声纹"
-        if not active():
-            return "已取消"
+        if not ready_to_play():
+            return self.trial_block or "已取消"
         # Isolate normal game events from this one exchange on the same chat.
         source = self.app.config["source"][:38] + "-test-" + uuid.uuid4().hex[:8]
         link = Link(dict(self.app.config, source=source))
         state = link.poll("")
-        if not state["enabled"] or not active():
-            return "已停止"
+        if not state["enabled"]:
+            return "服务端陪玩未开启"
+        if not ready_to_play():
+            return self.trial_block or "已取消"
         self.trial_status = "播报中"
+        self.trial_block = ""
         if not speech.speak("我在", active):
-            return "播报中断"
+            return self.trial_block or "播报中断"
         self.trial_status = "等你接话"
         until = speech.dialog.until
         peak = 0.0
@@ -244,7 +289,7 @@ class Voice:
                 if now >= until + .32 and not speech.vad.is_speech_detected():
                     break
         if not active():
-            return "已取消"
+            return self.trial_block or "已取消"
         if not answer or answer["kind"] != "reply" or not speech.guard.ready():
             return "没有确认接话，未发送"
         self.trial_status = "发送中"

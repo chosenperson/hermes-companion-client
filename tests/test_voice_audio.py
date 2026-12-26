@@ -288,6 +288,51 @@ def test_trial_does_not_start_or_enable_voice_while_paused_or_disabled():
     assert app.voice.trial is None and not app.voice.enabled
 
 
+@pytest.mark.parametrize("process,cls", [
+    ("explorer.exe", "Shell_TrayWnd"),
+    ("explorer.exe", "NotifyIconOverflowWindow"),
+    ("pythonw.exe", "hermes-companion471SystemTrayIcon"),
+])
+def test_only_explicit_trial_handles_tray_focus(monkeypatch, process, cls):
+    app = sample_app()
+    monkeypatch.setattr(v, "idle_seconds", lambda: 0)
+    fg = Foreground(process=process, window_class=cls, ex_style=0x80)
+    monkeypatch.setattr(v, "foreground", lambda: fg)
+    assert not v.allowed(app, fg, True)
+    app.voice.toggle_trial()
+    assert app.voice.eligible(trial=True)
+    app.config["deny_processes"].append(process)
+    assert not app.voice.eligible(trial=True)
+    assert "隐私" in app.voice.trial_block
+
+
+@pytest.mark.parametrize("target", ["menu", "empty", "locked", "private", "offline"])
+def test_trial_rechecks_focus_after_live_subscription(monkeypatch, target):
+    app = sample_app()
+    app.config["source"] = "pc"
+    voice = app.voice
+    normal = Foreground(process="browser.exe")
+    transient = {"menu": Foreground(process="explorer.exe", window_class="#32768"),
+                 "empty": Foreground(), "locked": Foreground(process="LockApp.exe"),
+                 "private": Foreground(process="secret.exe"), "offline": normal}
+    focus = []
+    monkeypatch.setattr(v, "foreground", lambda: focus.pop(0) if focus else normal)
+    monkeypatch.setattr(v, "idle_seconds", lambda: 0)
+    def poll(cursor):
+        focus.append(transient[target])
+        return {"enabled": target != "offline", "cursor": "c", "messages": []}
+    monkeypatch.setattr(v, "Link", lambda cfg: NS(poll=poll))
+    cues = []
+    voice.speech = NS(guard=NS(ready=lambda: True), speak=lambda text, active: cues.append(text))
+    voice.toggle_trial()
+    result = voice.try_reply(voice.trial)
+    if target in ("menu", "empty"):
+        assert cues == ["我在"] and result == "播报中断"
+    else:
+        assert cues == []
+        assert {"locked": "锁定", "private": "隐私", "offline": "服务端"}[target] in result
+
+
 @pytest.mark.parametrize("status,resp,expected", [(200, {"filtered": True, "accepted": False}, False),
     (202, {"accepted": True}, True), (302, {"accepted": True}, None), (200, {}, None)])
 def test_accepted_or_filtered_no_auto_retry(status, resp, expected):
