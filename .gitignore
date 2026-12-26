@@ -10,5 +10,7 @@ dist/
 *.png
 *.webp
 companion.log*
+voice-setup.log*
+*.dpapi
 companion-stall.log
 last-upload/

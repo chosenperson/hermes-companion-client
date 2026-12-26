@@ -166,6 +166,10 @@ class Companion:
         self._stop = threading.Event()
         self._wake = threading.Event()
         self.on_change = lambda: None
+        self.voice = None
+        if config.get("voice"):
+            from .voice import Voice
+            self.voice = Voice(self)
 
     # ---- 外部操作（托盘/热键）
     def look_now(self) -> None:
@@ -181,16 +185,22 @@ class Companion:
 
     def toggle_pause(self) -> None:
         self.paused = not self.paused
+        if self.voice:
+            self.voice.invalidate()
         log.info("本机暂停切换：%s", self.paused)
         self._set_status("本机已暂停截图" if self.paused else "已恢复")
 
     def _accept_state(self, state: dict) -> None:
+        if self.voice and not state.get("enabled") and self.state.get("enabled"):
+            self.voice.invalidate()
         if bool(state.get("watch")) != bool(self.state.get("watch")):
             self.watch["since"] = 0.0
         self.state = state
         self.decider.update_state(time.monotonic(), state)
 
     def control(self, action: str, source: str = "manual") -> None:
+        if action == "stop" and self.voice:
+            self.voice.invalidate()
         log.info("控制请求：%s source=%s", action, source)
         if self.auto and source == "manual":
             self.auto.manual(time.monotonic(), action)
@@ -287,6 +297,8 @@ class Companion:
     def _ensure_capturer(self) -> Capturer:
         if self.capturer is None:
             self.capturer = Capturer(self.config["backend"], self.config["monitor"])
+            if self.voice:
+                self.voice.bounds = self.capturer.bounds
             log.info("截图后端 %s 显示器 %s 已就绪", self.config["backend"], self.config["monitor"])
         return self.capturer
 
@@ -396,6 +408,8 @@ class Companion:
         self.watch_capturer = None
 
     def _reset_capturer(self) -> None:
+        if self.voice:
+            self.voice.bounds = None
         try:
             if self.capturer is not None:
                 self.capturer.close()
@@ -523,6 +537,13 @@ def run_tray(app: Companion) -> None:
             return action()
         return pystray.MenuItem(text, invoke, **kw)
 
+    def open_voice_setup():
+        import subprocess
+        config = getattr(app, "config_file", app_dir() / "config.json")
+        subprocess.Popen([sys.executable, "-X", "utf8", "-m", "companion.enroll",
+                          "--config", str(config)], cwd=app_dir(),
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
     menu = pystray.Menu(
         pystray.MenuItem(lambda _i: app.status, None, enabled=False),
         item("开始陪玩", lambda: app.control("start")),
@@ -536,6 +557,12 @@ def run_tray(app: Companion) -> None:
                          lambda icon, _item: app.toggle_watch(), visible=bool(app.config.get("watch_monitor"))),
         pystray.Menu.SEPARATOR,
         item(f"让伙伴看一眼（{app.config['hotkey_look']}）", app.look_now),
+        *([
+            item(lambda _i: f"游戏语音：{app.voice.status}（Ctrl+Alt+V 开关）", app.voice.toggle),
+            item(lambda _i: "改为仅游戏语音" if app.voice.manual else "本次在桌面和窗口游戏也启用语音",
+                 app.voice.toggle_manual),
+            item("声纹设置与本机录音测试", open_voice_setup, visible=not getattr(sys, "frozen", False)),
+        ] if app.voice else []),
         item(lambda _i: "恢复截图" if app.paused else f"暂停截图（{app.config['hotkey_pause']}）", app.toggle_pause),
         pystray.Menu.SEPARATOR,
         item("退出", lambda: (app.stop(), icon.stop())),
@@ -559,6 +586,8 @@ def bind_hotkeys(app: Companion) -> None:
 
         keyboard.add_hotkey(app.config["hotkey_look"], app.look_now)
         keyboard.add_hotkey(app.config["hotkey_pause"], app.toggle_pause)
+        if app.voice:
+            keyboard.add_hotkey("ctrl+alt+v", app.voice.toggle)
         if app.config.get("watch_monitor"):
             keyboard.add_hotkey(app.config["hotkey_watch"], app.toggle_watch)
     except Exception as exc:  # 没装 keyboard 或权限不足时不影响托盘
@@ -670,10 +699,13 @@ def main() -> None:
         log.info("客户端已经运行，跳过重复启动")
         return
     app = Companion(config)
+    app.config_file = Path(args.config).resolve() if args.config else app_dir() / "config.json"
     log.info("Hermes 陪玩客户端 %s 启动，来源 %s", __version__, config["source"])
     bind_hotkeys(app)
     worker = threading.Thread(target=app.run, name="capture", daemon=True)
     worker.start()
+    if app.voice:
+        app.voice.start()
     start_watchdog(app)
     if args.no_tray:
         try:

@@ -7,6 +7,55 @@
 
 本仓库只有电脑端。服务端（Hermes 插件 + 截图接收端）不在这里，接口见文末。
 
+## 游戏语音（可选）
+
+在已开启的陪玩会话中，当前游戏窗口满足自动陪玩条件时，电脑会播报伙伴的陪玩消息。对话仍在原聊天中。语音功能需要配套服务端支持，旧安装不含 `voice` 配置时保持原行为。
+
+- 听到伙伴说完后，在 5 秒内开口就能接话。以开口时间为准，可以说完整句。想撤销时单独说「取消」。
+- 主动找伙伴可以说「小祥，帮我看一下这关怎么走」。也可以先叫「小祥」，停一下，5 秒内再说正文。称呼本身不会发出去。
+- `Ctrl+Alt+V` 切换本机游戏语音。窗口化游戏可在托盘临时选择「本次在桌面和窗口游戏也启用语音」，这会扩大收音范围。切回仅游戏语音或重启即结束例外。锁屏、黑名单窗口、空闲、暂停、打开声纹设置或陪玩结束时暂停语音。
+- 在托盘选「声纹设置与本机录音测试」或运行 `python -X utf8 -m companion.enroll --config config.json`。先暂停外放，按提示录三句。点击录制才开始采样，读完可提前结束。之后可以开电视测试，窗口显示估计人数和通过声纹的转写，不会提交给伙伴。没有有效声纹时只播报。
+- Windows 端用指定麦克风的原生采样率收音，优先选信号较好的通道并重采样至 16 kHz。Silero 检测人声，Pyannote 估计说话人数和时间段，ERes2NetV2 比对本机声纹，SenseVoice 负责中文转写，另有中文关键词检测。音量突然变化会让同一个人被估成两个人，两段都符合本人声纹时仍保留。已识别的外人和重叠时段排除后，只转写余下片段。声音相似、持续重叠或远场噪声仍可能误收、漏收。声纹不能用于授权操作。
+- 本机不保存原声。声纹文件用 Windows DPAPI 保护。设置日志只包含设备参数、时长、音量、匹配数值、字数和判断结果。电脑与陪玩服务器间的语音接口只传文字。聊天内容受原聊天平台、模型服务和网关现有日志策略约束。播报由电脑把需朗读的文字提交给配置的线上语音合成服务，音频流在内存里播放。播放时关闭麦克风。
+
+### 配置
+
+在原虚拟环境中运行 `python -m pip install -r requirements-voice.txt`。模型使用 [sherpa-onnx 发布页](https://github.com/k2-fsa/sherpa-onnx/releases) 的下列资源，存放在同一个 `model_dir` 目录中。保留模型许可文件。
+
+- `sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17/` 和 `sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01/` 两个解压目录
+- `silero_vad.onnx`、`3dspeaker_speech_eres2netv2_sv_zh-cn_16k-common.onnx`、`sherpa-onnx-pyannote-segmentation-3-0.onnx`
+
+将以下对象合入现有 `config.json`。用 `python -m sounddevice` 确认输入端点。建议指定设备名及主机接口，避免重启后数字编号变化。命名设备不在时，客户端不会改用其他麦克风。
+
+```json
+{
+  "voice": {
+    "enabled": true,
+    "reply_seconds": 5,
+    "input_device": "替换为录音设备名 WASAPI",
+    "model_dir": "D:/Voice/models",
+    "profile_file": "D:/Voice/private/speaker.dpapi",
+    "token_file": "D:/Voice/private/voice.dpapi",
+    "tts": {
+      "endpoint": "https://api.minimaxi.com/v1/t2a_v2",
+      "model": "speech-2.8-hd",
+      "voice_id": "替换为已授权的音色",
+      "sample_rate": 24000,
+      "key_file": "D:/Voice/private/tts.dpapi",
+      "proxy": "direct"
+    }
+  }
+}
+```
+
+语音专用令牌必须和截图令牌不同，至少 32 字符。合成密钥由语音服务提供。使用绝对路径，并在运行客户端的 Windows 账户下分别封装这两项凭据。下面的命令会提示输入并拒绝覆盖已有文件。声纹文件由录入程序创建。
+
+```powershell
+python -c "import getpass,pathlib,win32crypt; p=pathlib.Path('D:/Voice/private'); p.mkdir(parents=True,exist_ok=True); [ (p/(name+'.dpapi')).open('xb').write(win32crypt.CryptProtectData(getpass.getpass(name+' > ').strip().encode(),name,None,None,None,1)) for name in ('voice','tts') ]"
+```
+
+服务端在原有 HTTPS 路径下提供 `GET /voice/events?after=...` 与 `POST /voice/text`。首次请求只取得游标。后续按来源接收新回复，不补播旧消息。提交消息只含随机 ID、`wake` 或 `reply` 类型和文字。服务端按原会话路由，并可过滤背景转写。发送未确认时不自动重发，避免重复。
+
 ## 自动陪玩（默认开启）
 
 不用在聊天里说“开始陪玩”：

@@ -1,0 +1,7 @@
+-r requirements.txt
+# Optional Windows voice companion
+numpy>=1.26
+sherpa-onnx==2.0.4
+sounddevice==0.5.6
+soxr==1.2.0
+pywin32>=306; sys_platform == 'win32'
