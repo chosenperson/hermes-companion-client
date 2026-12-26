@@ -115,6 +115,7 @@ def setup_voice(monkeypatch):
 @pytest.mark.parametrize("case", ["name", "wake", "reply"])
 def test_mic_closed_before_ack_only_real_input_queued_once(monkeypatch, case):
     voice, state = setup_voice(monkeypatch)
+    monkeypatch.setattr(v, "foreground", lambda: Foreground(process="pythonw.exe", title="陪玩 · 语音记录"))
     d = voice.speech.dialog
     def feed(samples, now):
         voice.speech.last_end = now - 2
@@ -168,3 +169,44 @@ def test_offline_cue_cannot_prevent_submission_or_bypass_pause(monkeypatch):
     assert released.is_set() and list(voice.waiting) == [msg["id"]]
     assert not voice._feedback("heard", lambda: False, 1)
     assert state.resets == [True]
+
+
+@pytest.mark.parametrize("opening", ["idle", "name", "reply"])
+def test_ready_on_first_mic_block_and_single_wake_while_still_recording(monkeypatch, opening):
+    voice, state = setup_voice(monkeypatch)
+    voice.cues = None
+    dialog = voice.speech.dialog
+    if opening == "reply":
+        dialog.played("请说", time.monotonic())
+    elif opening == "name":
+        dialog.decide("小祥。", time.monotonic() - 1, time.monotonic(), True)
+    events = []
+    blocks = []
+    def ping(kind, active):
+        assert active() and state.opened and blocks
+        events.append((kind, len(blocks)))
+        return True
+    voice.beeper = NS(play=ping)
+    voice.speech.reset = lambda: None
+    def feed(samples, now):
+        if len(blocks) == 2 and opening == "idle":
+            voice.speech.wake_signal = True
+        if len(blocks) == 4:
+            voice.incoming.put_nowait((0, now, None))
+    voice.speech.feed = feed
+    class Mic:
+        def __init__(self, cfg):
+            pass
+        def __enter__(self):
+            state.opened = True
+            return self
+        def read(self):
+            blocks.append(True)
+            assert len(blocks) <= 4
+            return np.zeros(512, np.float32), False
+        def __exit__(self, *exc):
+            state.opened = False
+    monkeypatch.setattr(microphone, "Microphone", Mic)
+    voice.listen(0)
+    assert not state.opened and len(blocks) == 4 and voice.outgoing.empty()
+    assert events == ([("wake", 2)] if opening == "idle" else [("ready", 1)])

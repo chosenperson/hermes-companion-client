@@ -135,6 +135,35 @@ def test_other_speaker_never_reaches_asr():
     assert speech.feed([], 11) is None
 
 
+@pytest.mark.parametrize("spelling", ["X祥g。", "小象。", "想。"])
+@pytest.mark.parametrize("hit", [True, False])
+def test_tiny_name_needs_matching_acoustics_and_opens_only_a_window(spelling, hit):
+    speech = fake_speech(Match(True, .68, .50))
+    speech.keyword = lambda *a, **kw: hit
+    speech.transcribe = lambda _: spelling
+    assert speech._recognize(np.ones(15000, np.float32), 1, 3) is None
+    assert bool(speech.dialog.kind) == hit and not speech.dialog.pending
+
+
+def test_preview_is_advisory_and_never_advances_the_dialogue_alone():
+    speech = fake_speech(Match(True, .68, .50))
+    speech._raw.append(np.ones(12000, np.float32))
+    speech._count = 12000
+    speech.preview_kws = NS(create_stream=lambda: NS(accept_waveform=lambda *a: None),
+                            is_ready=lambda s: True, decode_stream=lambda s: None,
+                            keyword_spotter=NS(get_result=lambda s: NS(keyword="小祥", timestamps=[.10])))
+    speech._preview()
+    assert speech.wake_signal and not speech.dialog.kind
+    speech.transcribe = lambda _: "我没有这么说"
+    assert speech.feed([], 4) is None
+    assert not speech.dialog.kind
+    speech.reset()
+    speech.guard.match = lambda samples: Match(False, .15, .48)
+    speech._raw.append(np.ones(12000, np.float32))
+    speech._preview()
+    assert not speech.wake_signal and not speech.dialog.kind
+
+
 def test_mixed_speech_filters_before_wake_and_reply():
     speech = fake_speech(Match(True, 0.75, 0.50, True, "isolated", 2, ((0, 16000), (32000, 48000))))
     chunks = {0: "小祥，走左边", 32000: "还是右边？"}
@@ -308,9 +337,11 @@ def test_one_shot_trial_isolated_and_bounded(monkeypatch, case):
             return np.zeros(512, dtype=np.float32), case == "lost"
     monkeypatch.setattr(mic, "Microphone", FakeMic)
     dialog = va.Conversation(5)
-    def speak(text, active):
+    def speak(text, active, on_first_audio=None):
         assert active()
         heard.append(text)
+        if on_first_audio:
+            on_first_audio(now[0])
         dialog.played(text, now[0])
         return case != "failed_playback"
     def feed(samples, at):

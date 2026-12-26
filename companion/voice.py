@@ -5,6 +5,7 @@ import logging
 import queue
 import threading
 import time
+from time import strftime
 import uuid
 from urllib.parse import urlsplit
 
@@ -78,8 +79,6 @@ def _window_block(app, fg, *, trial=False, desktop=False):
         return "电脑已锁定" if fg.process else _NO_FOCUS
     if fg.title == "陪玩 · 声纹设置":
         return "请关闭声纹设置"
-    if fg.title == "陪玩 · 语音记录" and not desktop:
-        return "查看记录时暂停收音"
     if not process_allowed(fg.process, cfg["allow_processes"], cfg["deny_processes"]):
         return "隐私窗口，请切回普通窗口"
     if is_transient_window(fg) and not ((trial or desktop) and _trial_tray(fg)):
@@ -127,7 +126,18 @@ class Voice:
         self.trial_status = ""
         self.trial_block = ""
         self.retry_at = 0.
+        self.detail = ""
+        self.level = 0.
+        self.level_until = 0.
         self.cues = None
+        self.beeper = None
+        if self.cfg.get("beep_enabled"):
+            try:
+                from .voice_beep import Beeper
+                self.beeper = Beeper(self.cfg)
+                log.info("本机唤醒和开麦提示音已启用")
+            except Exception:
+                log.warning("提示音不可用，继续陪玩")
         if self.cfg.get("feedback_file"):
             try:
                 from .voice_feedback import Feedback
@@ -194,11 +204,51 @@ class Voice:
     def active(self, generation):
         return generation == self.generation and time.monotonic() < self.online and self.eligible()
 
+    def _notice(self, message):
+        # Only fixed categories and local scores. Never publish transcript text.
+        self.detail = strftime("%H:%M:%S") + "  " + message
+
+    def _meter(self, samples, now):
+        if samples is not None and len(samples):
+            # Peak hold across the 200 ms UI heartbeat. Raw input, before VAD gain.
+            value = min(1., (float(samples.std()) * 26.) ** .5)
+            self.level = max(value, self.level * .89 if self.level_until > now else 0.)
+            self.level_until = now + .32
+
+    def _ready(self, active, now):
+        """First actual input block after speech, never a passive reopen or network retry."""
+        dialog = self.speech.dialog
+        if not self.beeper or not dialog.kind or dialog.pending or now >= dialog.until:
+            return
+        if self.beeper.play("ready", active):
+            dialog.until = now + dialog.seconds
+            self._notice(f"麦克风已打开，{dialog.seconds:g} 秒内可以接话")
+
+    def _wake(self, active):
+        if getattr(self.speech, "wake_signal", False):
+            self.speech.wake_signal = False
+            if self.beeper and self.beeper.play("wake", active):
+                self._notice("听到「小祥」，正在听")
+
     def poll(self):
         # A previous long poll can still be blocked for 12 s after a privacy
         # pause. Permit one replacement; old generations never queue replies.
+        publisher = None
+        if self.cfg.get("history_file"):
+            try:
+                from .voice_status import Publisher
+                publisher = Publisher(self.cfg)
+            except Exception:
+                log.warning("语音状态显示未启用")
         workers = {}
         while not self.stop.is_set():
+            if publisher is not None:
+                try:
+                    state = self.trial_status if self.trial is not None else self.status
+                    publisher.update(state, self.detail, self.level if self.level_until > time.monotonic() else 0.)
+                except Exception:
+                    log.warning("语音状态显示不可用")
+                    publisher = None
             workers = {k: t for k, t in workers.items() if t.is_alive()}
             epoch = self.generation
             if (epoch not in workers and len(workers) < 2
@@ -207,6 +257,10 @@ class Voice:
                 workers[epoch] = worker
                 worker.start()
             self.stop.wait(.20)
+        if publisher is not None:
+            publisher.close()
+        if self.beeper:
+            self.beeper.close()
 
     def _receive(self, epoch):
         cursor = ""
@@ -259,10 +313,11 @@ class Voice:
             return False
         try:
             played = self.cues.play(name, active)
-            if played:
-                first = self.cues.output.first_audio_at
-                if first is not None:
-                    log.info("语音反馈（%s）触发到首音 %.2fs", name, first - triggered)
+            first = self.cues.output.first_audio_at
+            if first is not None and first >= triggered:
+                log.info("语音反馈（%s）触发到首音 %.2fs", name, first - triggered)
+            if not played:
+                log.info("语音反馈未确认完成")
             return played
         except Exception as exc:
             log.warning("语音反馈播放失败：%s", type(exc).__name__)
@@ -300,6 +355,7 @@ class Voice:
             self.waiting.pop(next(iter(self.waiting), ""), None)
         self.waiting[turn] = (ended or started, started, ack)
         self._record("user", getattr(link, "accepted_text", None) or message["text"], turn)
+        self._notice("小祥已收到，等待回复")
         log.info("语音文字已接收（%s），停顿和本机处理约 %.2fs，提交 %.2fs",
                  message["kind"], started - (ended or started), ack - started)
         return True
@@ -312,13 +368,22 @@ class Voice:
             ended, started, ack = timing
             detail = f"停顿和本机处理 {started-ended:.1f} 秒 · 提交 {ack-started:.1f} 秒 · 等回复 {arrival-ack:.1f} 秒"
         self._record("assistant", str(event["text"]), turn or str(event.get("id") or ""), detail)
-        play_at = time.monotonic()
-        played = self.speech.speak(str(event["text"]), active)
-        first = getattr(getattr(self.speech, "tts", None), "first_audio_at", None)
-        if played and first and first >= play_at:
-            log.info("语音播报耗时：回传到首音 %.2fs，播报 %.2fs", first-arrival, time.monotonic()-first)
+        first = None
+
+        def on_first_audio(started_at):
+            # Report a successful device write even if the window changes before drain.
+            nonlocal first
+            first = started_at
+            self._notice("小祥开始回答")
+            log.info("语音播报耗时：回传到首音 %.2fs", first-arrival)
             if timing:
                 log.info("语音接话耗时：等回复 %.2fs，说完到首音约 %.2fs", arrival-ack, first-ended)
+
+        played = self.speech.speak(str(event["text"]), active, on_first_audio)
+        if first is not None:
+            log.info("语音播报%s，首音后 %.2fs", "已完成" if played else "未确认完成", time.monotonic()-first)
+        elif not played:
+            log.info("语音播报未开始")
         return played
 
     def send(self):
@@ -334,10 +399,14 @@ class Voice:
                 if (self.active(epoch) and time.monotonic() - created < 4 and self.speech is not None
                         and self.speech.guard.ready()):
                     if not self._submit(link, message, ended):
+                        self._notice("背景声已滤除，未发送")
                         log.info("已滤除背景语音")
+                else:
+                    self._notice("语音状态已变化，未发送")
             except Exception as exc:
                 # A lost response doesn't prove the server didn't receive it.
                 log.warning("语音发送未确认，不重复投递：%s", type(exc).__name__)
+                self._notice("发送未确认，请查看记录")
                 if self.active(epoch):
                     self.status = "发送未确认"
                     if not self.incoming.full():
@@ -388,11 +457,17 @@ class Voice:
         while active():
             respond_to_name = False
             with Microphone(self.cfg) as mic:
+                opening = True
                 while active() and speech.dialog.kind == "reply":
                     samples, lost = mic.read()
                     if lost:
                         return "录音中断"
                     now = time.monotonic()
+                    if opening:
+                        opening = False
+                        self._ready(active, now)
+                        until = speech.dialog.until
+                    self._meter(samples, now)
                     answer = speech.feed(samples, now)
                     if answer or now >= until + 17:
                         break
@@ -431,12 +506,6 @@ class Voice:
     def listen(self, epoch):
         from .microphone import Microphone
 
-        # Keep receiving and recording replies while the reader is open.
-        if foreground().title == "陪玩 · 语音记录":
-            self.status = "查看记录，暂停收音"
-            self.speech.reset()
-            self.stop.wait(.20)
-            return
         if not self.speech.guard.ready():
             self.status = "等待录入声纹，仅播报"
             self.speech.reset()
@@ -449,6 +518,8 @@ class Voice:
                 self._last_ready = epoch
             pending = None
             check = 0
+            opening = True
+            active = lambda: self.active(epoch)
             while True:
                 now = time.monotonic()
                 if not self.incoming.empty():
@@ -457,21 +528,31 @@ class Voice:
                         self.speech.reset()
                         return
                 if now >= check:
-                    if (not self.active(epoch) or foreground().title == "陪玩 · 语音记录"
-                            or not self.speech.guard.ready()):
+                    if not self.active(epoch) or not self.speech.guard.ready():
                         self.speech.reset()
                         return
-                    self.status = ("等你说完" if self.speech.dialog.pending else
+                    self.status = ("检测到人声" if self.speech.vad.is_speech_detected() else
+                                   "已唤醒，等你说完" if self.speech.dialog.pending else
                                    "等你接话" if now < self.speech.dialog.until else "听「小祥」")
                     check = now + 0.12
                 samples, lost = mic.read()
                 if lost:
+                    self._notice("麦克风数据中断，请重说")
                     self.speech.reset()
                     continue
-                result = self.speech.feed(samples, time.monotonic())
-                if (result and self.active(epoch) and foreground().title != "陪玩 · 语音记录"
-                        and not self.outgoing.full()):
+                at = time.monotonic()
+                if opening:
+                    opening = False
+                    self._ready(active, at)
+                self._meter(samples, at)
+                result = self.speech.feed(samples, at)
+                if getattr(self.speech, "notice", ""):
+                    self._notice(self.speech.notice)
+                    self.speech.notice = ""
+                self._wake(active)
+                if result and self.active(epoch) and not self.outgoing.full():
                     triggered = time.monotonic()
+                    self._notice("听到了，正在发送")
                     self.outgoing.put_nowait((epoch, triggered, dict(result, id=uuid.uuid4().hex),
                                               self.speech.last_end))
                     if self.cues:
@@ -480,11 +561,11 @@ class Voice:
                         break
                 elif self._name_due(mic, self.speech):
                     name, triggered = "name", time.monotonic()
+                    self._notice("已唤醒，提示后请接着说")
                     break
         if self.incoming.empty():
             self.status = "回应唤醒" if name == "name" else "确认听到"
-            self._feedback(name, lambda: self.active(epoch) and foreground().title != "陪玩 · 语音记录",
-                           triggered)
+            self._feedback(name, lambda: self.active(epoch), triggered)
 
     def run(self):
         engaged = False

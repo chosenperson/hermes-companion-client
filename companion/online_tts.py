@@ -173,13 +173,13 @@ class OnlineTTS:
             raise ValueError("Invalid TTS clip")
         return bytes(clip)
 
-    def play(self, text, active) -> bool:
+    def play(self, text, active, on_first_audio=None) -> bool:
         """Interruptible even while HTTP waits. Only a fully drained utterance opens the mic."""
         self.first_audio_at = None
         if not text.strip() or not active():
             return False
         with closing(self._stream(text, active)) as chunks:
-            return self._play_chunks(chunks, active)
+            return self._play_chunks(chunks, active, on_first_audio)
 
     def play_pcm(self, pcm: bytes, active) -> bool:
         """Play a cached mono int16 cue at the configured rate, without a network request."""
@@ -188,7 +188,7 @@ class OnlineTTS:
             return False
         return self._play_chunks((pcm,), active)
 
-    def _play_chunks(self, chunks, active) -> bool:
+    def _play_chunks(self, chunks, active, on_first_audio=None) -> bool:
         output = None
         drained = False
         try:
@@ -221,6 +221,11 @@ class OnlineTTS:
                     output.write(chunk)
                     if started is not None:
                         self.first_audio_at = started
+                        if on_first_audio is not None:
+                            try:
+                                on_first_audio(started)
+                            except Exception as exc:
+                                log.warning("无法记录语音首音耗时：%s", type(exc).__name__)
             if output is None or remainder or not active():
                 return False
             output.stop(ignore_errors=False)

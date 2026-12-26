@@ -156,14 +156,15 @@ def test_desktop_permission_and_pause(monkeypatch):
     assert not app.voice.eligible()
 
 
-def test_history_keeps_connection_but_no_live_mic(monkeypatch):
+def test_history_keeps_wake_enabled_on_desktop(monkeypatch):
     app = desktop(monkeypatch)
     monkeypatch.setattr(v, "foreground", lambda: Foreground(process="pythonw.exe", title="陪玩 · 语音记录"))
     assert app.voice.eligible()
-    resets = []
-    app.voice.speech = NS(reset=lambda: resets.append(True))
-    app.voice.listen(0)
-    assert resets and "暂停收音" in app.voice.status
+    app.voice.toggle_manual()
+    assert not app.voice.eligible()
+    app.voice.toggle_manual()
+    app.paused = True
+    assert not app.voice.eligible()
 
 
 def test_only_final_text_and_matching_reply_archived(monkeypatch, caplog):
@@ -184,15 +185,39 @@ def test_only_final_text_and_matching_reply_archived(monkeypatch, caplog):
     assert voice._submit(link, msg, 1.)
     assert saved == [("user", "最后的文本", msg["id"])]
     clock[0] = 9.2
-    def say(text, active):
+    def say(text, active, on_first_audio):
+        clock[0] = 10.
+        on_first_audio(clock[0])
+        assert "说完到首音约 9.00s" in caplog.text and "语音播报已完成" not in caplog.text
         clock[0] = 12.
         return active()
-    voice.speech = NS(speak=say, tts=NS(first_audio_at=10.))
+    voice.speech = NS(speak=say)
     assert voice._play_reply(dict(reply_to=msg["id"], text="小祥的回答"), 9.2, lambda: True)
     assert saved[-1][:3] == ("assistant", "小祥的回答", msg["id"])
     assert "等回复 6.0 秒" in saved[-1][-1]
     assert not voice.waiting and "说完到首音约 9.00s" in caplog.text
     assert all(s not in caplog.text for s in (msg["text"], "最后的文本", "小祥的回答"))
+
+
+@pytest.mark.parametrize("wrote", [True, False])
+def test_timing_survives_interruption_but_does_not_reuse_previous_audio(monkeypatch, caplog, wrote):
+    voice = desktop(monkeypatch).voice
+    voice._record = lambda *args: None
+    voice.waiting["test"] = (1., 3., 4.)
+    monkeypatch.setattr(v, "time", NS(monotonic=lambda: 12.))
+    caplog.set_level("INFO", "companion")
+
+    def interrupted(text, active, on_first_audio):
+        if wrote:
+            on_first_audio(10.)
+        return False
+
+    voice.speech = NS(speak=interrupted, tts=NS(first_audio_at=6.))
+    assert not voice._play_reply(dict(reply_to="test", text="不写入日志"), 9., lambda: True)
+    assert ("说完到首音约 9.00s" in caplog.text) == wrote
+    assert ("语音播报未确认完成" in caplog.text) == wrote
+    assert ("语音播报未开始" in caplog.text) != wrote
+    assert "语音播报已完成" not in caplog.text and "不写入日志" not in caplog.text
 
 
 def test_send_failure_labelled_and_filtered_not_saved(monkeypatch):

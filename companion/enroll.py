@@ -66,6 +66,13 @@ class Recorder:
 
         self.cfg = cfg
         self.finish = threading.Event()
+        self.beeper = None
+        if cfg.get("beep_enabled"):
+            try:
+                from .voice_beep import Beeper
+                self.beeper = Beeper(cfg)
+            except Exception:
+                log.warning("录音提示音不可用")
         self.extractor = Extractor(cfg)
         root = Path(cfg["model_dir"])
         asr = root / "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17"
@@ -95,6 +102,8 @@ class Recorder:
                     if cancel.is_set():
                         raise Retry("已取消。")
                     frame, _ = mic.read()
+                    if n == 0 and getattr(self, "beeper", None):
+                        self.beeper.play("ready", lambda: not cancel.is_set() and not self.finish.is_set())
                     chunks.append(frame)
                     if n % 3 == 0:
                         level = 20 * np.log10(max(float(np.std(chunks[-3:])), 1e-5))

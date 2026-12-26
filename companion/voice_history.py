@@ -147,6 +147,7 @@ class Window:
     def __init__(self, root, cfg):
         import tkinter as tk
         from tkinter import ttk
+        from .voice_status import Subscriber
 
         self.root, self.cfg = root, cfg
         self.rows = []
@@ -170,6 +171,17 @@ class Window:
         self.count.pack(side="right")
         tk.Label(root, text="仅本机加密保存最近 100 条文字，不保存录音。", font=(font, 10),
                  fg=muted, bg=paper).pack(anchor="w", pady=(unit(3), unit(14)))
+        self.live = Subscriber(cfg)
+        live = tk.Frame(root, bg=paper)
+        live.pack(fill="x")
+        self.meter = ttk.Progressbar(live, length=unit(100), maximum=1.0, mode="determinate")
+        self.meter.pack(side="right")
+        tk.Label(live, text="输入电平", font=(font, 9), fg=muted, bg=paper).pack(
+            side="right", padx=unit(8))
+        self.current = tk.Label(live, font=(font, 10, "bold"), fg=teal, bg=paper, anchor="w")
+        self.current.pack(side="left", fill="x", expand=True)
+        self.decision = tk.Label(root, font=(font, 10), fg=muted, bg=paper, anchor="w")
+        self.decision.pack(fill="x", pady=(unit(3), unit(12)))
         footer = tk.Frame(root, bg=paper)
         footer.pack(side="bottom", fill="x", pady=(unit(14), 0))
         for title, fn, bg, fg in (("清空记录", self.delete, paper, "#963c40"),
@@ -234,6 +246,13 @@ class Window:
         self.refresh()
         self.root.after(1500, self.tick)
 
+    def live_tick(self):
+        status, detail, level = self.live.read() or ("未连接", "", 0.0)
+        self.current.configure(text="当前　" + status)
+        self.decision.configure(text="上次判定　" + (detail or "暂无"))
+        self.meter.configure(value=level)
+        self.root.after(100, self.live_tick)
+
     def copy(self, event=None):
         if not self.view.tag_ranges("sel"):
             self.status.configure(text="请先选中文字")
@@ -281,6 +300,7 @@ def main():
             messagebox.showerror(TITLE, "无法启用窗口截图保护，语音记录未显示。", parent=root)
             root.destroy()
             return
+        window.live_tick()
         window.tick()
         root.mainloop()
     except Exception:

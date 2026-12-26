@@ -65,6 +65,30 @@ def test_play_streams_and_drains_once(rig):
     rig.output.close.assert_called_once()
 
 
+def test_first_audio_callback_runs_once_on_first_write_and_never_on_failed_write(rig):
+    rig.lines = [packet(b"ab" * 2800, 2)]
+    reports = []
+
+    def observe(first):
+        reports.append((first, rig.output.write.call_count, rig.output.stop.called))
+
+    assert rig.player.play("甲", lambda: True, observe)
+    assert reports == [(rig.player.first_audio_at, 1, False)]
+    assert rig.output.write.call_count > 1
+    rig.output.write.side_effect = OSError("no output")
+    assert not rig.player.play("乙", lambda: True, observe)
+    assert len(reports) == 1
+
+
+def test_callback_failure_does_not_stop_playback(rig, caplog):
+    rig.lines = [packet(b"ab" * 2000, 2)]
+    report = Mock(side_effect=ValueError("private diagnostic data"))
+    assert rig.player.play("甲", lambda: True, report)
+    report.assert_called_once_with(rig.player.first_audio_at)
+    assert rig.audio() == b"ab" * 2000
+    assert "private diagnostic data" not in caplog.text
+
+
 def test_first_audio_at_tracks_only_the_first_accepted_write_of_each_call(rig, monkeypatch):
     now = 10.0
 

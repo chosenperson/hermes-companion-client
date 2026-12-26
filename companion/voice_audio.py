@@ -1,6 +1,7 @@
 """Local speech pipeline. All microphone samples are short-lived in memory."""
 from __future__ import annotations
 
+import logging
 import re
 import time
 from collections import deque
@@ -13,6 +14,7 @@ BLOCK = 512
 WAKE = re.compile(r"^[，、。！？,.!?…\s]*([小晓肖笑筱孝][祥翔详湘香])([\s，、。！？,.!?～~：:…]*)")
 TRIM = " \r\n，、。！？,.!?～~：:…「」“”\""
 CANCEL = {"取消", "取消发送", "不要发", "别发", "别发了", "算了不发了", "不用发了"}
+_SHORT_NAME = re.compile(r"(?:x[祥翔]g?|[小晓肖笑筱孝]?[翔祥详湘想香响向巷项象像箱厢])", re.I)
 
 
 def spoken_parts(text):
@@ -157,11 +159,18 @@ class Speech:
         self.asr = so.OfflineRecognizer.from_sense_voice(
             model=str(a / "model.int8.onnx"), tokens=str(a / "tokens.txt"), num_threads=2,
             language="zh", use_itn=True)
-        self.kws = so.KeywordSpotter(
+        kws_args = dict(
             tokens=str(k / "tokens.txt"), keywords_file=str(Path(__file__).with_name("wake.txt")),
             num_threads=1, keywords_score=1.5, keywords_threshold=0.12,
             **{p: str(k / f"{p}-epoch-12-avg-2-chunk-16-left-64.onnx")
                for p in ("encoder", "decoder", "joiner")})
+        self.kws = so.KeywordSpotter(**kws_args)
+        self.preview_kws = None
+        if cfg.get("beep_enabled"):
+            try:
+                self.preview_kws = so.KeywordSpotter(num_trailing_blanks=0, **kws_args)
+            except Exception:
+                logging.getLogger("companion").warning("实时唤醒提示不可用，改在断句后提示")
         config = so.VadModelConfig()
         config.silero_vad = so.SileroVadModelConfig(
             model=str(root / "silero_vad.onnx"), threshold=0.46, window_size=BLOCK,
@@ -183,7 +192,48 @@ class Speech:
         self._peak = 0.0
         self._short = None
         self.feedback = ""
+        self.notice = ""
+        self.wake_signal = False
+        self._previewed = False
+        self._streams = None
         self.last_end = None
+
+    def _preview(self):
+        """Signal a verified opening vocative. A preview never sends or arms a turn."""
+        import numpy as np
+        kws = self.preview_kws
+        if self._streams is None:
+            self._preview_start = self._count
+            first = np.concatenate(self._raw)
+            self._onset_limit = len(first) / RATE + .04
+            self._streams = []
+            # Offset by half an encoder chunk to catch calls split at a block boundary.
+            for lead in (0, 5 * BLOCK):
+                stream = kws.create_stream()
+                if lead:
+                    stream.accept_waveform(RATE, np.zeros(lead, np.float32))
+                stream.accept_waveform(RATE, first)
+                self._streams.append((stream, lead))
+        elif self._count - self._preview_start > RATE * 1.45:
+            self._streams = []
+        else:
+            for stream, _ in self._streams:
+                stream.accept_waveform(RATE, self._raw[-1])
+        for stream, lead in self._streams:
+            while kws.is_ready(stream):
+                kws.decode_stream(stream)
+                result = kws.keyword_spotter.get_result(stream)
+                if not result.keyword or not len(result.timestamps):
+                    continue
+                if result.timestamps[0] - lead / RATE > self._onset_limit:
+                    # Mid-sentence mentions and quotations need the full text.
+                    continue
+                self._streams = []
+                part = np.concatenate(self._raw)
+                check = self.guard.match(part)
+                if check.passed and check.speakers == 1 and not check.mixed:
+                    self._previewed = self.wake_signal = True
+                return
 
     def keyword(self, samples, lead=9600):
         import numpy as np
@@ -217,6 +267,13 @@ class Speech:
         self.vad.accept_waveform(samples)
         if self.vad.empty():
             speaking = self.vad.is_speech_detected()
+            if (speaking and getattr(self, "preview_kws", None) is not None
+                    and not self.dialog.pending and now > self.dialog.until and self._raw):
+                try:
+                    self._preview()
+                except Exception:
+                    self.preview_kws = None
+                    logging.getLogger("companion").warning("改在断句后提示唤醒")
             if len(self._raw) > 20 and not speaking:
                 while len(self._raw) > 20:
                     self._raw.popleft()
@@ -225,10 +282,13 @@ class Speech:
         data = segment.samples
         offset = getattr(segment, "start", None)
         self.vad.pop()
+        self._streams = None
         if not 0.18 * RATE <= len(data) <= 16 * RATE:
+            self._previewed = False
             self.dialog.reset()
             self._short = None
             self.feedback = "说话时间过短或过长"
+            self.notice = self.feedback
             return None
         # Do not count the VAD's end-of-speech delay against the reply window.
         started = now - (len(data) / RATE + 0.72)
@@ -243,7 +303,13 @@ class Speech:
                 ended = now - (self._count - end) / RATE
                 pre = min(4 * BLOCK, offset - first)
                 data = np.concatenate(self._raw)[offset - first - pre:end - first + 5 * BLOCK].copy()
-        return self._recognize(data, started, now, pre, ended=ended)
+        listening = self.dialog.pending or started <= self.dialog.until
+        answer = self._recognize(data, started, now, pre, ended=ended)
+        if (not self._previewed and not listening and
+                (answer or self.dialog.pending or self.dialog.name_ended is not None)):
+            self.wake_signal = True
+        self._previewed = False
+        return answer
 
     def _recognize(self, data, started, now, pre=0, *, ended=None):
         match = self.guard.match(data)
@@ -270,6 +336,7 @@ class Speech:
                 self.feedback = "多人声音重叠或说话人变化"
             else:
                 self.feedback = "没有分出清晰人声"
+            self.notice = self.feedback
             return None
         # A TV presenter may have started this VAD segment. The reply
         # window is measured from the first verified speaker interval.
@@ -280,6 +347,14 @@ class Speech:
         # the body. Don't let a TV line trigger an unrelated owner reply.
         text = match.transcribe(data, self.transcribe)
         call = address(text)
+        # A two-syllable call sometimes decodes as a single character or a
+        # Latin initial. Require keyword evidence in the verified owner's audio.
+        if (not call and not window and len(data) <= 1.85 * RATE
+                and _SHORT_NAME.fullmatch(text.strip(TRIM))
+                and ((self._previewed and not match.mixed) or any(
+                    self.keyword(part) or self.keyword(part, lead=6400) for part in match.parts(data)))):
+            text = "小祥"
+            call = address(text)
         # Only an owner's segment containing a plausible direct address can
         # trigger a call. Retry with a different frame alignment, not a partial word.
         triggered = bool(call) and (call.strong or (window and call.in_reply) or any(
@@ -288,18 +363,20 @@ class Speech:
         if answer or self.dialog.pending:
             self.last_end = self.dialog.buffer.end if self.dialog.pending else (now if ended is None else ended)
             self.feedback = ""
+            self.notice = "声纹通过，等你说完"
         else:
             if not text:
                 self.feedback = "声纹已通过，未听清内容"
-            elif not window:
-                self.feedback = "未在接话时间内开口"
-            elif self.dialog.kind == "wake":
+            elif self.dialog.name_ended is not None:
                 self.feedback = "只听到名字"
+            elif not window and not triggered:
+                self.feedback = ("声纹通过，称呼发音不确定" if call else "声纹通过，没听到「小祥」")
             else:
                 self.feedback = "已取消或已过滤"
+            self.notice = self.feedback
         return answer
 
-    def speak(self, text, active):
+    def speak(self, text, active, on_first_audio=None):
         """Play via the default output. Keep the input closed until playback drains."""
         from .online_tts import OnlineTTS
         parts = spoken_parts(text)
@@ -308,7 +385,7 @@ class Speech:
         self.reset()
         if self.tts is None:
             self.tts = OnlineTTS(self.cfg)
-        if not self.tts.play("".join(parts), active):
+        if not self.tts.play("".join(parts), active, on_first_audio):
             return False
         # The output stream has already drained. Leave a short echo guard
         # without losing most of a two-syllable answer to input startup.
