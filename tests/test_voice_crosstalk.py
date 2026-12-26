@@ -29,7 +29,7 @@ def test_isolated_name_with_stray_particle_requires_acoustic_hit():
     assert call and not call.strong and call.corrected() == "小祥"
     dialog = Conversation(5, lookback=10, pause=2)
     dialog.decide("笑祥了。", 1, 2, keyword=True)
-    assert dialog.name_due(3.51, False)
+    assert dialog.name_due(4.01, False)
     assert not dialog.tick(4, False)
 
 

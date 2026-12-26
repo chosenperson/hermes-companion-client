@@ -7,7 +7,7 @@ import time
 from collections import deque
 from pathlib import Path
 
-from .voice_turn import TurnBuffer, address, safe_piece
+from .voice_turn import TurnBuffer, address, missing_address, safe_piece
 
 RATE = 16000
 BLOCK = 512
@@ -65,7 +65,8 @@ class Conversation:
 
     def name_due(self, now, speaking):
         """A short gap can be the middle of a sentence. Never talk over its next clause."""
-        if self.name_ended is None or now - self.name_ended < 1.50:
+        gap = max(1.50, self.buffer.pause) if self.buffer else 1.50
+        if self.name_ended is None or now - self.name_ended < gap:
             return False
         self.name_ended = None
         return not speaking and not self.pending and bool(self.kind) and now < self.until
@@ -81,18 +82,21 @@ class Conversation:
             self.kind, self.until = "", 0
         return result
 
-    def decide(self, text, started, now, keyword=False, *, ended=None, score=None):
+    def decide(self, text, started, now, keyword=False, *, ended=None, score=None, heard_at=None):
         self.name_ended = None
         text = re.sub(r"\s+", " ", text).strip()
         ended = now if ended is None else ended
         window = self.kind if self.pending or started <= self.until else ""
-        call = address(text)
+        confirmed = heard_at is not None and not window
+        call = address(text, acoustic=confirmed)
+        if confirmed and not call and not missing_address(text):
+            confirmed = False
         if call and (keyword or (window and (call.strong or call.in_reply))):
             text = call.corrected()
         else:
             call = None
         prefix = WAKE.match(text) if call else None
-        if not window and not (keyword and call):
+        if not window and not confirmed and not (keyword and call):
             if self.buffer:
                 if re.sub(r"\W+", "", text) in CANCEL:
                     self.buffer.clear()
@@ -104,8 +108,8 @@ class Conversation:
                 self.buffer.focus(score)
             elif not self.buffer.related(score) and re.sub(r"\W+", "", text) not in CANCEL:
                 return None
-        if prefix:
-            text = text[prefix.end():].strip()
+        if prefix or (confirmed and not text.strip(TRIM)):
+            text = text[prefix.end():].strip() if prefix else ""
             if not text.strip(TRIM):
                 if self.pending:
                     self.buffer.end = ended
@@ -131,7 +135,9 @@ class Conversation:
         if self.buffer:
             if not self.pending:
                 called = started
-                if call and call.before:
+                if confirmed:
+                    called = heard_at
+                elif call and call.before:
                     called += (ended - started) * len(call.before) / max(1, len(text))
                 self.buffer.begin(kind, called, ended)
                 self.kind = kind
@@ -166,7 +172,7 @@ class Speech:
                for p in ("encoder", "decoder", "joiner")})
         self.kws = so.KeywordSpotter(**kws_args)
         self.preview_kws = None
-        if cfg.get("beep_enabled"):
+        if cfg.get("beep_enabled") or cfg.get("context_seconds"):
             try:
                 self.preview_kws = so.KeywordSpotter(num_trailing_blanks=0, **kws_args)
             except Exception:
@@ -195,16 +201,17 @@ class Speech:
         self.notice = ""
         self.wake_signal = False
         self._previewed = False
+        self._hit_sample = None
         self._streams = None
         self.last_end = None
 
     def _preview(self):
-        """Signal a verified opening vocative. A preview never sends or arms a turn."""
+        """Keep the keyword position for this VAD segment, independent of final ASR."""
         import numpy as np
         kws = self.preview_kws
         if self._streams is None:
-            self._preview_start = self._count
             first = np.concatenate(self._raw)
+            self._stream_base = self._count - len(first)
             self._onset_limit = len(first) / RATE + .04
             self._streams = []
             # Offset by half an encoder chunk to catch calls split at a block boundary.
@@ -214,8 +221,6 @@ class Speech:
                     stream.accept_waveform(RATE, np.zeros(lead, np.float32))
                 stream.accept_waveform(RATE, first)
                 self._streams.append((stream, lead))
-        elif self._count - self._preview_start > RATE * 1.45:
-            self._streams = []
         else:
             for stream, _ in self._streams:
                 stream.accept_waveform(RATE, self._raw[-1])
@@ -225,10 +230,13 @@ class Speech:
                 result = kws.keyword_spotter.get_result(stream)
                 if not result.keyword or not len(result.timestamps):
                     continue
-                if result.timestamps[0] - lead / RATE > self._onset_limit:
-                    # Mid-sentence mentions and quotations need the full text.
-                    continue
+                onset = result.timestamps[0] - lead / RATE
+                self._hit_sample = self._stream_base + round(onset * RATE)
                 self._streams = []
+                if onset > self._onset_limit:
+                    # Defer mid-sentence mentions and quotations until we
+                    # have the whole utterance and a full speaker check.
+                    return
                 part = np.concatenate(self._raw)
                 check = self.guard.match(part)
                 if check.passed and check.speakers == 1 and not check.mixed:
@@ -285,6 +293,7 @@ class Speech:
         self._streams = None
         if not 0.18 * RATE <= len(data) <= 16 * RATE:
             self._previewed = False
+            self._hit_sample = None
             self.dialog.reset()
             self._short = None
             self.feedback = "说话时间过短或过长"
@@ -309,6 +318,7 @@ class Speech:
                 (answer or self.dialog.pending or self.dialog.name_ended is not None)):
             self.wake_signal = True
         self._previewed = False
+        self._hit_sample = None
         return answer
 
     def _recognize(self, data, started, now, pre=0, *, ended=None):
@@ -328,6 +338,16 @@ class Speech:
             if not match.passed:
                 self._short = (self.dialog.until, now, data)
         if not match.passed:
+            if self._previewed and not self.dialog.pending:
+                # A clean, owner-verified opening earned the cue. If the full
+                # segment fails, never decode it or submit the previous context
+                # on its own. Leave a chance for a fresh verified continuation.
+                self.dialog.kind, self.dialog.until = "wake", now + self.dialog.seconds
+                self.dialog.name_ended = now if ended is None else ended
+                self.feedback = "听到称呼，后续声音不清，等你接着说"
+                self.notice = self.feedback
+                logging.getLogger("companion").info("唤醒后未分出清晰本人声音，等待接话")
+                return None
             if len(data) < .60 * RATE:
                 self.feedback = "人声太短"
             elif match.reason == "different" and match.score >= 0:
@@ -346,24 +366,39 @@ class Speech:
         # Only the verified person's speech can supply either the name or
         # the body. Don't let a TV line trigger an unrelated owner reply.
         text = match.transcribe(data, self.transcribe)
-        call = address(text)
+        # Keep a streaming hit for one segment only. The second pass verifies
+        # the speaker again but need not re-spell the name or match KWS twice.
+        # Mixed speech still needs the call inside an isolated owner span.
+        heard_at = None
+        if (not window and not match.mixed and match.speakers == 1
+                and self._hit_sample is not None):
+            hit = now - (self._count - self._hit_sample) / RATE
+            if self._previewed or started - .25 <= hit <= (now if ended is None else ended):
+                heard_at = max(started, min(hit, now if ended is None else ended))
+        if (heard_at is not None and len(data) <= 1.85 * RATE
+                and text.strip(TRIM) in {"小", "晓", "肖", "笑", "筱", "孝", "x", "X"}):
+            text = "小祥"
+        call = address(text, acoustic=heard_at is not None)
         # A two-syllable call sometimes decodes as a single character or a
         # Latin initial. Require keyword evidence in the verified owner's audio.
         if (not call and not window and len(data) <= 1.85 * RATE
                 and _SHORT_NAME.fullmatch(text.strip(TRIM))
-                and ((self._previewed and not match.mixed) or any(
+                and (heard_at is not None or any(
                     self.keyword(part) or self.keyword(part, lead=6400) for part in match.parts(data)))):
             text = "小祥"
             call = address(text)
-        # Only an owner's segment containing a plausible direct address can
-        # trigger a call. Retry with a different frame alignment, not a partial word.
-        triggered = bool(call) and (call.strong or (window and call.in_reply) or any(
+        # Ambiguous spellings without a streaming hit still need acoustic
+        # confirmation in the verified owner's audio.
+        triggered = bool(call) and (heard_at is not None or call.strong or (window and call.in_reply) or any(
             self.keyword(part) or self.keyword(part, lead=6400) for part in match.parts(data)))
-        answer = self.dialog.decide(text, started, now, triggered, ended=ended, score=match.score)
+        answer = self.dialog.decide(text, started, now, triggered, ended=ended, score=match.score,
+                                    heard_at=heard_at)
         if answer or self.dialog.pending:
             self.last_end = self.dialog.buffer.end if self.dialog.pending else (now if ended is None else ended)
             self.feedback = ""
             self.notice = "声纹通过，等你说完"
+            if self.dialog.pending and self.dialog.buffer.past:
+                self.notice = f"已带上先前 {len(self.dialog.buffer.past)} 段话，等你说完"
         else:
             if not text:
                 self.feedback = "声纹已通过，未听清内容"

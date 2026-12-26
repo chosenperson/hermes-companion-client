@@ -70,12 +70,13 @@ def test_name_without_body_waits_until_quiet_does_not_post_or_repeat():
     c.decide("小祥。", 1, 2.7, True, ended=2)
     assert not c.name_due(2.9, False)
     assert not c.name_due(3.3, False)
-    assert c.name_due(3.51, False) and not c.name_due(3.7, False)
+    assert not c.name_due(3.51, False)
+    assert c.name_due(4.01, False) and not c.name_due(4.7, False)
     assert c.tick(4.5, False) is None and not c.pending
     c.reset()
     c.decide("小祥。", 6, 7.7, True, ended=7)
-    assert not c.name_due(8.51, True)
-    assert not c.name_due(8.8, False)
+    assert not c.name_due(9.01, True)
+    assert not c.name_due(9.2, False)
     c.decide("怎么走", 7.8, 10, False, ended=9.3)
     assert not c.name_due(11, False)
     assert c.tick(11.31, False) == {"kind": "wake", "text": "怎么走"}
@@ -120,7 +121,7 @@ def test_mic_closed_before_ack_only_real_input_queued_once(monkeypatch, case):
     def feed(samples, now):
         voice.speech.last_end = now - 2
         if case == "name":
-            return d.decide("小祥", now - 2, now - .4, True, ended=now-1.55)
+            return d.decide("小祥", now - 3, now - .4, True, ended=now-2.05)
         if case == "reply":
             d.played("说说看", now - 5.)
         d.decide("小祥，看看地图", now - 3, now - 1.3, True, ended=now-2.1)

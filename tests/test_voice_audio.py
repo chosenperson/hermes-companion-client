@@ -145,7 +145,7 @@ def test_tiny_name_needs_matching_acoustics_and_opens_only_a_window(spelling, hi
     assert bool(speech.dialog.kind) == hit and not speech.dialog.pending
 
 
-def test_preview_is_advisory_and_never_advances_the_dialogue_alone():
+def streaming_opening():
     speech = fake_speech(Match(True, .68, .50))
     speech._raw.append(np.ones(12000, np.float32))
     speech._count = 12000
@@ -154,14 +154,83 @@ def test_preview_is_advisory_and_never_advances_the_dialogue_alone():
                             keyword_spotter=NS(get_result=lambda s: NS(keyword="小祥", timestamps=[.10])))
     speech._preview()
     assert speech.wake_signal and not speech.dialog.kind
+    speech.wake_signal = False  # the output loop consumes the cue immediately
+    return speech
+
+
+def test_streaming_call_keeps_same_speaker_body_when_asr_drops_the_name():
+    speech = streaming_opening()
     speech.transcribe = lambda _: "我没有这么说"
-    assert speech.feed([], 4) is None
-    assert not speech.dialog.kind
+    speech.keyword = lambda *a, **kw: pytest.fail("already heard")
+    assert speech.feed([], 4) == dict(kind="wake", text="我没有这么说")
+    assert not speech.wake_signal and speech._hit_sample is None
+    assert speech.feed([], 8) is None
     speech.reset()
     speech.guard.match = lambda samples: Match(False, .15, .48)
     speech._raw.append(np.ones(12000, np.float32))
     speech._preview()
     assert not speech.wake_signal and not speech.dialog.kind
+
+
+@pytest.mark.parametrize("text", ["取消", "别发。", "确认执行", "/approve", "！reset"])
+def test_streaming_call_never_bypasses_cancel_and_command_filters(text):
+    s = streaming_opening()
+    s.dialog = va.Conversation(5, lookback=10, pause=2)
+    s.dialog.decide("前文", 1, 2, score=.65)
+    s.transcribe = lambda _: text
+    assert s.feed([], 7) is None
+    assert not s.dialog.pending and not s.dialog.buffer.past and not s.wake_signal
+    assert not s.dialog.tick(10, False)
+
+
+@pytest.mark.parametrize("text", ["我说小祥来了", "他们说小，祥今天不会来", "把小祥叫过来", "去小巷里找"])
+def test_interior_hit_never_turns_quoted_text_into_a_command(text):
+    s = fake_speech(Match(True, .71, .48))
+    s._count, s._hit_sample = 4 * va.RATE, 2 * va.RATE
+    s.transcribe = lambda _: text
+    assert s.feed([], 7) is None and not s.wake_signal and not s.dialog.kind
+
+
+@pytest.mark.parametrize("text", ["刚才那段没听清小祥重来一遍", "刚才那段没听清，重来一遍"])
+def test_interior_acoustic_hit_remembers_both_sides_and_does_not_move_the_lookback(text):
+    s = fake_speech(Match(True, .72, .48))
+    s.dialog = va.Conversation(5, lookback=10, pause=2)
+    s.dialog.decide("太早", 5, 6, score=.7)
+    s.dialog.decide("这局", 7, 8, score=.7)
+    s._count, s._hit_sample = 4 * va.RATE, 2 * va.RATE
+    s.transcribe = lambda _: text
+    # The name occurred at 16; preserve the part from 7, not the one from 5.
+    assert not s.feed([], 18) and s.wake_signal
+    s.dialog.decide("最后一句", 18.5, 20.7, ended=20, score=.7)
+    assert not s.dialog.tick(21.98, False)
+    assert s.dialog.tick(22, False) == dict(kind="wake", text=f"这局。{text}。最后一句")
+    assert s.dialog.tick(24, False) is None
+
+
+def test_verified_cue_cannot_release_rejected_audio_or_past_text_alone():
+    s = streaming_opening()
+    s.dialog = va.Conversation(5, lookback=10, pause=2)
+    s.dialog.decide("还有前面", 1, 2, score=.65)
+    s.transcribe = lambda _: pytest.fail("never decode rejected audio")
+    s.guard.match = lambda _: Match(False, .15, .5, True, "overlap", 2)
+    assert not s.feed([], 7) and not s.dialog.pending and not s.wake_signal
+    assert s.dialog.name_due(8.5, False)
+    assert not s.dialog.tick(10, False)
+    assert s.dialog.kind == "wake" and not s.dialog.pending
+    s.reset()
+    assert not s.dialog.kind and not s.dialog.buffer.past
+    assert s._hit_sample is None and not s._previewed
+
+
+def test_streaming_proof_cannot_leak_across_a_reset_or_into_another_speaker():
+    s = streaming_opening()
+    s.guard.match = lambda _: Match(True, .71, .5, True, "isolated", 2, ((24000, 47000),))
+    s.transcribe = lambda _: "帮我放段相声"
+    assert not s.feed([], 5) and not s.dialog.kind
+    s = streaming_opening()
+    s.transcribe = lambda _: "帮我放段相声"
+    s.reset()
+    assert not s.feed([], 5) and not s.dialog.kind
 
 
 def test_mixed_speech_filters_before_wake_and_reply():

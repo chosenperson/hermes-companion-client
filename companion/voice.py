@@ -228,7 +228,8 @@ class Voice:
         if getattr(self.speech, "wake_signal", False):
             self.speech.wake_signal = False
             if self.beeper and self.beeper.play("wake", active):
-                self._notice("听到「小祥」，正在听")
+                if not self.speech.dialog.pending:
+                    self._notice("听到「小祥」，正在听")
 
     def poll(self):
         # A previous long poll can still be blocked for 12 s after a privacy

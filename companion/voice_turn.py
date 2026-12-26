@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+import logging
 import re
 import unicodedata
 
@@ -33,7 +34,7 @@ class Address:
         return self.before + "小祥" + self.after
 
 
-def address(text):
+def address(text, *, acoustic=False):
     """Find a direct address, never merely a name occurring in narration."""
     for m in _CANDIDATE.finditer(text):
         before, after = text[:m.start()], text[m.end():]
@@ -64,6 +65,12 @@ def address(text):
             asks = bool(_REQUEST.match(right))
             direct = (not left and (asks or (separated and not guess))
                       or bool(left) and asks and (separated or before != left or left.endswith(("一下", "吗", "呢", "啊", "呀"))))
+        if not direct and acoustic:
+            # A real keyword is stronger than an ASR comma or a short list
+            # of request verbs. Don't reinterpret a quotation or a place.
+            direct = (name[-1] in "翔祥详湘香响向想"
+                      and not left.endswith(("把", "让", "给", "跟", "对", "在", "和", "去"))
+                      and not right.startswith(("叫过来", "这个名字", "这个人", "的名字", "这两个字")))
         if not direct:
             continue
         if guess and left and not right:
@@ -77,6 +84,13 @@ def address(text):
         in_reply = name.lower() != "xiaogg" and name != "小强"
         return Address(before, after, name, strong, in_reply)
     return None
+
+
+def missing_address(text):
+    """Allow a verified acoustic call to survive a missing ASR name, never a rejected mention."""
+    compact = re.sub(r"\W+", "", text)
+    return not (_CANDIDATE.search(compact) or re.search(r"小[巷象像箱厢]", compact)
+                or re.search(r'[「『“"]', text))
 
 
 def safe_piece(text):
@@ -186,7 +200,11 @@ class TurnBuffer:
             history.pop(0)
             text = _join(history + self.body)
         kind = self.kind
+        body_count = len(self.body)
         self.clear()
         if not text or len(text) > 300 or not safe_piece(text):
             return None
+        if kind == "wake":
+            logging.getLogger("companion").info(
+                "唤醒组句：先前 %d 段，本轮 %d 段，共 %d 字", len(history), body_count, len(text))
         return {"kind": kind, "text": correct_crosstalk(text)}
