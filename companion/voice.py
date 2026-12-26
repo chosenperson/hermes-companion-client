@@ -117,6 +117,8 @@ class Voice:
         self.waiting = {}
         self.generation = 0
         self.online = 0
+        self.muted_since = 0.
+        self.drop_before = 0.
         self.bounds = None
         self.incoming = queue.Queue(maxsize=6)
         self.outgoing = queue.Queue(maxsize=1)
@@ -165,7 +167,30 @@ class Voice:
     def invalidate(self):
         self.generation += 1
         self.online = 0
+        self.muted_since = 0.
         self.waiting.clear()
+
+    def _brief_transition(self):
+        """Keep only the existing poll across a short menu or Alt+Tab focus gap.
+
+        Input and output still stop immediately. A real pause, privacy
+        window, lock screen, change of profile or exit ends the subscription.
+        """
+        now = time.monotonic()
+        if (not self.enabled or not self.manual or self.trial is not None or now >= self.online
+                or not self.cfg.get("desktop_wake") or not self.app.state.get("enabled")
+                or self.app.paused or self.stop.is_set()):
+            return False
+        if self.muted_since and now - self.muted_since > 3.:
+            return False
+        try:
+            if self.cfg.get("profile_file"):
+                from .voiceprint import _setup_running
+                if _setup_running(self.cfg["profile_file"]):
+                    return False
+            return _window_block(self.app, foreground(), desktop=True) in (_MENU, _NO_FOCUS)
+        except Exception:
+            return False
 
     def toggle_trial(self):
         """Request one real reply from the existing audio thread, or cancel it."""
@@ -228,8 +253,18 @@ class Voice:
         if getattr(self.speech, "wake_signal", False):
             self.speech.wake_signal = False
             if self.beeper and self.beeper.play("wake", active):
+                self.speech.dialog.cued(time.monotonic())
                 if not self.speech.dialog.pending:
                     self._notice("听到「小祥」，正在听")
+
+    def _capture_time(self, mic, now):
+        dialog = self.speech.dialog
+        dialog.catching_up = getattr(mic, "backlogged", False)
+        if dialog.cue_at and self.beeper:
+            first = getattr(getattr(self.beeper, "output", None), "first_audio_at", None)
+            if first and first > dialog.cue_at:
+                dialog.cued(first)
+        return getattr(mic, "block_end", None) or now
 
     def poll(self):
         # A previous long poll can still be blocked for 12 s after a privacy
@@ -267,9 +302,10 @@ class Voice:
         cursor = ""
         try:
             link = Link(self.app.config)
-            while epoch == self.generation and self.eligible():
+            while epoch == self.generation and (self.eligible() or self._brief_transition()):
                 data = link.poll(cursor)
-                if epoch != self.generation or not self.eligible():
+                audible = self.eligible()
+                if epoch != self.generation or not (audible or self._brief_transition()):
                     return
                 if not data.get("enabled"):
                     self.retry_at = time.monotonic() + 2
@@ -277,6 +313,8 @@ class Voice:
                     return
                 cursor = data["cursor"]
                 self.online = time.monotonic() + 27
+                if not audible or self.muted_since:
+                    continue  # Advance the cursor without replay across a blocked window.
                 for event in data.get("messages", []):
                     text = str(event["text"]).strip()
                     if text and not self.incoming.full():
@@ -303,10 +341,10 @@ class Voice:
             return False
         # Consume samples queued during speaker verification before deciding
         # whether the caller has already started the next word.
-        backlog = getattr(mic, "queue", None)
-        if backlog is not None and backlog.qsize() > 2:
+        if getattr(mic, "backlogged", False) or getattr(speech, "recovered_now", False):
             return False
-        return speech.dialog.name_due(time.monotonic(), speech.vad.is_speech_detected())
+        at = getattr(mic, "block_end", None) or time.monotonic()
+        return speech.dialog.name_due(at, speech.vad.is_speech_detected())
 
     def _feedback(self, name, active, triggered):
         """Called only on the audio thread, after leaving the input device."""
@@ -399,7 +437,7 @@ class Voice:
             try:
                 if link is None:
                     link = Link(self.app.config)
-                if (self.active(epoch) and time.monotonic() - created < 4 and self.speech is not None
+                if (self.active(epoch) and self.drop_before < created and time.monotonic() - created < 4 and self.speech is not None
                         and self.speech.guard.ready()):
                     if not self._submit(link, message, ended):
                         self._notice("背景声已滤除，未发送")
@@ -471,10 +509,11 @@ class Voice:
                         self._ready(active, now)
                         until = speech.dialog.until
                     self._meter(samples, now)
-                    answer = speech.feed(samples, now)
-                    if answer or now >= until + 17:
+                    at = self._capture_time(mic, now)
+                    answer = speech.feed(samples, at)
+                    if answer or at >= until + 60:
                         break
-                    if now >= speech.dialog.until + .32 and not speech.dialog.pending and not speech.vad.is_speech_detected():
+                    if at >= speech.dialog.until + .45 and not speech.dialog.pending and not speech.vad.is_speech_detected():
                         break
                     if self._name_due(mic, speech):
                         respond_to_name = True
@@ -519,15 +558,14 @@ class Voice:
             if getattr(self, "_last_ready", None) != epoch:
                 log.info("语音唤醒麦克风已就绪（%s）", "游戏和桌面" if self.manual else "仅游戏")
                 self._last_ready = epoch
-            pending = None
             check = 0
             opening = True
             active = lambda: self.active(epoch)
             while True:
                 now = time.monotonic()
                 if not self.incoming.empty():
-                    pending = pending or now
-                    if (not self.speech.dialog.pending and not self.speech.vad.is_speech_detected()) or now - pending >= 18:
+                    if (not self.speech.dialog.pending and self.speech.dialog.name_ended is None
+                            and not self.speech.vad.is_speech_detected() and not self.speech.dialog.catching_up):
                         self.speech.reset()
                         return
                 if now >= check:
@@ -541,6 +579,7 @@ class Voice:
                 samples, lost = mic.read()
                 if lost:
                     self._notice("麦克风数据中断，请重说")
+                    log.warning("麦克风采样中断，放弃不连续的片段")
                     self.speech.reset()
                     continue
                 at = time.monotonic()
@@ -548,13 +587,16 @@ class Voice:
                     opening = False
                     self._ready(active, at)
                 self._meter(samples, at)
-                result = self.speech.feed(samples, at)
+                result = self.speech.feed(samples, self._capture_time(mic, at))
                 if getattr(self.speech, "notice", ""):
                     self._notice(self.speech.notice)
                     self.speech.notice = ""
                 self._wake(active)
                 if result and self.active(epoch) and not self.outgoing.full():
                     triggered = time.monotonic()
+                    if self.speech.last_end:
+                        log.info("收音完成：%s，尾音后 %.2fs，%d 字", result["kind"],
+                                 triggered - self.speech.last_end, len(result["text"]))
                     self._notice("听到了，正在发送")
                     self.outgoing.put_nowait((epoch, triggered, dict(result, id=uuid.uuid4().hex),
                                               self.speech.last_end))
@@ -599,17 +641,24 @@ class Voice:
                     log.info("本机语音模型已就绪")
                     continue
                 if not eligible:
-                    if engaged and self.trial is None:
+                    temporary = engaged and self._brief_transition()
+                    if temporary:
+                        if not self.muted_since and self.speech:
+                            self.speech.reset()
+                        self.muted_since = self.muted_since or time.monotonic()
+                        self.drop_before = time.monotonic()
+                    elif engaged and self.trial is None:
                         self.invalidate()
                         if self.speech:
                             self.speech.reset()
-                    engaged = False
+                    engaged = temporary
                     self.status = "关" if not self.enabled else "等待游戏或恢复"
                     if self.enabled and self.manual:
                         self.status = _window_block(self.app, foreground(), desktop=True) or "暂停收音"
                     self.stop.wait(0.25)
                     continue
                 engaged = True
+                self.muted_since = 0.
                 epoch = self.generation
                 if not self.active(epoch):
                     self.status = "等待语音连接"
@@ -621,7 +670,7 @@ class Voice:
                     self.listen(epoch)
                     continue
                 source, arrival, event = self.incoming.get_nowait()
-                if source != epoch or time.monotonic() - arrival > 40:
+                if source != epoch or arrival <= self.drop_before or time.monotonic() - arrival > 40:
                     continue
                 self.status = "播报中"
                 if event is None:

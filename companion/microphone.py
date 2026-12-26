@@ -9,6 +9,8 @@ import numpy as np
 
 RATE = 16000
 BLOCK = 512
+_MAX_BACKLOG = 4.0  # allow slow local speaker verification to finish
+_CATCH_UP = .12
 
 
 class Microphone:
@@ -24,7 +26,10 @@ class Microphone:
         self.channel = None
         self.power = np.zeros(self.channels)
         self.drops = 0
-        self.queue = queue.Queue(maxsize=256)
+        self._reported = 0
+        self.queue = queue.Queue(maxsize=2048)
+        self._captured = self._consumed = self._discarded = 0  # native input frames
+        self._frame_end = self.block_end = None
         self.buffer = np.empty(0, np.float32)
         self.resampler = (soxr.ResampleStream(self.rate, RATE, 1, dtype="float32", quality="MQ")
                           if self.rate != RATE else None)
@@ -32,10 +37,42 @@ class Microphone:
         self._uninit = None
 
     def _callback(self, samples, frames, clock, status):
-        try:
-            self.queue.put_nowait((samples.copy(), bool(status.input_overflow), time.monotonic()))
-        except queue.Full:
+        at = time.monotonic()
+        # PortAudio's time origin can differ from monotonic(). Only use the
+        # relative age of the last sample when both device clocks are valid.
+        adc = getattr(clock, "inputBufferAdcTime", 0.)
+        current = getattr(clock, "currentTime", 0.)
+        if adc and current and 0 < adc <= current:
+            age = current - adc - frames / self.rate
+            if 0 < age < _MAX_BACKLOG:
+                at -= age
+        through = self._captured + frames
+        # Keep the newest contiguous suffix on overload. Bound by time as
+        # well as packet count, since blocksize=0 permits variable callbacks.
+        while (through - max(self._consumed, self._discarded) > self.rate * _MAX_BACKLOG
+               or self.queue.full()):
+            try:
+                self._discarded = self.queue.get_nowait()[3]
+            except queue.Empty:
+                break
             self.drops += 1
+        self.queue.put_nowait((samples.copy(), bool(status.input_overflow), at, through))
+        self._captured = through
+
+    def _pending(self):
+        return len(self.buffer) + (self.resampler.delay() if self.resampler is not None else 0.)
+
+    @property
+    def backlogged(self):
+        queued = max(0, self._captured - max(self._consumed, self._discarded))
+        return queued / self.rate + self._pending() / RATE > _CATCH_UP
+
+    def _discontinuity(self):
+        # Never join samples from opposite sides of a gap in the filter or VAD.
+        self.buffer = np.empty(0, np.float32)
+        self._frame_end = None
+        if self.resampler is not None:
+            self.resampler.clear()
 
     def __enter__(self):
         import sounddevice as sd
@@ -80,20 +117,47 @@ class Microphone:
         return self.resampler.resample_chunk(mono) if self.resampler is not None else mono
 
     def read(self):
-        before = self.drops
+        # A full queue can drop frames while the caller is busy with ASR.
+        # Compare to the last *reported* count, not the count on entry.
+        reported = self.drops
+        if reported != self._reported:
+            self._discontinuity()
+        elif self._frame_end is not None and time.monotonic() - self._frame_end > _MAX_BACKLOG:
+            self.drops += 1
+            self._discontinuity()
+        gap_seen = False
         while len(self.buffer) < BLOCK:
             try:
-                frame, overflow, at = self.queue.get(timeout=1.5)
+                frame, overflow, at, through = self.queue.get(timeout=1.5)
             except queue.Empty:
                 raise TimeoutError("Microphone not delivering samples") from None
-            if overflow:
+            gap = through - len(frame) != self._consumed
+            self._consumed = through
+            stale = time.monotonic() - at > _MAX_BACKLOG
+            if overflow or stale or (self._frame_end is not None
+                                     and at - self._frame_end - len(frame) / self.rate > 1.5):
                 self.drops += 1
-            if time.monotonic() - at > 1.5:
-                self.drops += 1
+                gap = True
+            if gap:
+                self._discontinuity()
+                gap_seen = True
+            if stale:
                 continue
             self.buffer = np.concatenate((self.buffer, self.mono(frame)))
+            self._frame_end = at
         block, self.buffer = self.buffer[:BLOCK], self.buffer[BLOCK:]
-        return block, self.drops != before
+        # Account for both leftover PCM and SoXR's variable output delay.
+        # Anchor each block to capture time, smoothing callback jitter without
+        # letting either processing delays or device clock drift accumulate.
+        end = self._frame_end - self._pending() / RATE
+        reported = self.drops
+        lost = gap_seen or reported != self._reported
+        self._reported = reported
+        if self.block_end is not None and not lost:
+            expected = self.block_end + BLOCK / RATE
+            end = expected + max(-.001, min(.001, end - expected))
+        self.block_end = min(end, time.monotonic())
+        return block, lost
 
 
 def gain_for_detection(samples, prev):

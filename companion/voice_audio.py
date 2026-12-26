@@ -7,7 +7,7 @@ import time
 from collections import deque
 from pathlib import Path
 
-from .voice_turn import TurnBuffer, address, missing_address, safe_piece
+from .voice_turn import TurnBuffer, address, interjection, missing_address, safe_piece
 
 RATE = 16000
 BLOCK = 512
@@ -50,6 +50,9 @@ class Conversation:
         if self.buffer:
             self.buffer.clear()
         self.until = 0
+        self.cue_at = 0.
+        self.catching_up = False
+        self.onset_margin = 0.
         self.kind = ""
         self.name_ended = None
         self.last_spoken = ""
@@ -63,23 +66,46 @@ class Conversation:
     def pending(self):
         return bool(self.buffer and self.buffer.kind)
 
+    def cued(self, at):
+        # A late keyword confirmation may arrive well after the end of
+        # the previous word. The person can only react once the cue sounds.
+        self.cue_at = max(self.cue_at, at)
+        if self.kind and not self.pending:
+            self.until = max(self.until, at + self.seconds + self.onset_margin + .3)
+
+    def collecting(self, now, end):
+        if self.catching_up:
+            return True
+        if (self.cue_at and self.name_ended is not None and self.kind == "wake"
+                and now < self.cue_at + self.seconds + self.onset_margin):
+            return True
+        if not self.buffer:
+            return False
+        return now < max(end, self.cue_at) + self.buffer.pause + self.onset_margin
+
     def name_due(self, now, speaking):
         """A short gap can be the middle of a sentence. Never talk over its next clause."""
         gap = max(1.50, self.buffer.pause) if self.buffer else 1.50
-        if self.name_ended is None or now - self.name_ended < gap:
+        if (self.name_ended is None or now - self.name_ended < gap
+                or self.collecting(now, self.name_ended)):
             return False
         self.name_ended = None
+        self.cue_at = 0.
         return not speaking and not self.pending and bool(self.kind) and now < self.until
 
     def tick(self, now, speaking):
         if not self.buffer:
             return None
         was_pending = self.pending
+        if was_pending and self.collecting(now, self.buffer.end):
+            return None
         result = self.buffer.ready(now, speaking)
         if was_pending and not self.pending:
             self.reset()
-        elif not speaking and not self.pending and now > self.until + .32:
+        elif not speaking and not self.pending and now > self.until + .45 and not self.catching_up:
             self.kind, self.until = "", 0
+            self.cue_at = 0.
+            self.name_ended = None
         return result
 
     def decide(self, text, started, now, keyword=False, *, ended=None, score=None, heard_at=None, words=()):
@@ -98,6 +124,15 @@ class Conversation:
             text = call.corrected()
         else:
             call = None
+        if confirmed and interjection(text):
+            text = ""
+        if window == "wake" and not call and interjection(text):
+            if self.pending:
+                self.buffer.end = ended
+            else:
+                self.name_ended = ended
+                self.until = now + self.seconds
+            return None
         prefix = WAKE.match(text) if call else None
         if not window and not confirmed and not (keyword and call):
             if self.buffer:
@@ -125,6 +160,8 @@ class Conversation:
                         self.buffer.begin("wake", called, ended)
                         return None
                 self.kind, self.until = window or "wake", now + self.seconds
+                if self.cue_at and self.kind == "wake":
+                    self.until = max(self.until, self.cue_at + self.seconds + self.onset_margin + .3)
                 self.name_ended = ended
                 return None
         if re.fullmatch(r"(?:在吗[\s，、。！？,.!?…]*){2,}(?:呃[。.]?)?", text):
@@ -192,6 +229,11 @@ class Speech:
         self.vad = so.VoiceActivityDetector(config, buffer_size_in_seconds=24)
         self.dialog = Conversation(cfg.get("reply_seconds", 5), lookback=cfg.get("context_seconds", 0),
                                    pause=cfg.get("end_silence_seconds", 0))
+        self.rescue_vad = None
+        if self.dialog.buffer and self.dialog.buffer.lookback:
+            config.silero_vad.threshold = .35
+            config.silero_vad.min_silence_duration = .46
+            self.rescue_vad = so.VoiceActivityDetector(config, buffer_size_in_seconds=16)
         self.reset_audio()
 
     def reset(self):
@@ -199,7 +241,14 @@ class Speech:
         self.reset_audio()
 
     def reset_audio(self):
+        from .voice_window import VoiceWindow
+
         self.vad.reset()
+        self._window = (VoiceWindow(self.dialog.buffer.lookback)
+                        if self.dialog.buffer and getattr(self, "rescue_vad", None) else None)
+        self._tail_at = None
+        if self._window:
+            self.rescue_vad.reset()
         self._raw = deque(maxlen=18 * RATE // BLOCK)
         self._count = 0
         self._peak = 0.0
@@ -287,15 +336,66 @@ class Speech:
                 self._word_times = tuple(offsets)
         return text
 
+    def _recover(self, now, start, end, *, before):
+        """Find quiet speech outside the primary segments. Only verified audio reaches ASR."""
+        from .voice_window import quiet_speech
+        from .voiceprint import signal
+        window = self._window
+        if not window or not self.dialog.buffer:
+            return
+        count = 0
+        try:
+            for offset, raw in window.gaps(start, end, before=before):
+                for a, b, audio in quiet_speech(self.rescue_vad, raw):
+                    if len(audio) < .60 * RATE:
+                        continue
+                    owner = self.guard.match(audio)
+                    if not owner.passed or owner.mixed or owner.speakers != 1:
+                        continue
+                    text = self.transcribe(signal(audio))
+                    if not text or interjection(text) or not safe_piece(text):
+                        continue
+                    begin = now - (self._count - offset - a) / RATE
+                    finish = now - (self._count - offset - b) / RATE
+                    if re.sub(r"\W+", "", text) in CANCEL:
+                        if before:
+                            self.dialog.buffer.clear()
+                        else:
+                            self.dialog.reset()
+                        self._window.clear()
+                        return
+                    if before:
+                        self.dialog.buffer.remember(text, begin, owner.score)
+                    else:
+                        # A recovery cannot start a new turn or extend an expired reply.
+                        if not self.dialog.kind or (not self.dialog.pending and begin > self.dialog.until):
+                            break
+                        self.dialog.decide(text, begin, now, ended=finish, score=owner.score)
+                        if self.dialog.pending:
+                            self.last_end = self.dialog.buffer.end
+                    count += 1
+        except Exception:
+            logging.getLogger("companion").warning("轻声补录不可用，保留主识别结果")
+        finally:
+            self.rescue_vad.reset()
+        if count:
+            logging.getLogger("companion").info("轻声补录：%s %d 段", "前文" if before else "后文", count)
+
     def feed(self, samples, now):
         # Amplify quiet blocks only for VAD. Match and decode the original
         # microphone signal, with the same context used during enrollment.
         from .microphone import gain_for_detection
+        # Silero only confirms a new onset after several frames. A word
+        # already in the microphone at the pause boundary must win the race.
+        self.dialog.onset_margin = .38
+        self.recovered_now = False
         if self._short and (now > self.dialog.until + 2 or not self.dialog.kind):
             self._short = None
         if len(samples):
             self._raw.append(samples)
             self._count += len(samples)
+            if self._window:
+                self._window.push(samples, self._count)
             samples, self._peak = gain_for_detection(samples, self._peak)
         self.vad.accept_waveform(samples)
         if self.dialog.buffer and len(self._raw) > 13 * RATE // BLOCK and self.vad.empty():
@@ -304,6 +404,8 @@ class Speech:
             self.vad.flush()
         if self.vad.empty():
             speaking = self.vad.is_speech_detected()
+            if self._window and speaking:
+                self._window.onset()
             if (speaking and getattr(self, "preview_kws", None) is not None
                     and not self.dialog.pending and now > self.dialog.until and self._raw):
                 try:
@@ -314,16 +416,32 @@ class Speech:
             if len(self._raw) > 20 and not speaking:
                 while len(self._raw) > 20:
                     self._raw.popleft()
-            return self.dialog.tick(now, speaking)
+            if self._window and self._tail_at is not None and not speaking:
+                end = self.dialog.buffer.end if self.dialog.pending else self.dialog.name_ended
+                if end is not None and not self.dialog.collecting(now, end):
+                    start, self._tail_at = self._tail_at, None
+                    self._recover(now, start, self._count, before=False)
+                    # Re-read capture backlog before committing, even after a fast second pass.
+                    self.recovered_now = True
+                    return None
+            result = self.dialog.tick(now, speaking)
+            if result and self._window:
+                self._window.clear()
+            return result
         segment = self.vad.front
         data = segment.samples
         offset = getattr(segment, "start", None)
         self.vad.pop()
         self._streams = None
+        if self._window and offset is not None:
+            self._window.cover(offset - 4 * BLOCK, offset + len(data) + 5 * BLOCK)
         if not 0.18 * RATE <= len(data) <= 16 * RATE:
             self._previewed = False
             self._hit_sample = None
-            self.dialog.reset()
+            if self._window:
+                self._window.finish()
+            if not self.dialog.pending and not self.dialog.kind:
+                self.dialog.reset()
             self._short = None
             self.feedback = "说话时间过短或过长"
             self.notice = self.feedback
@@ -345,6 +463,12 @@ class Speech:
             self._raw.popleft()
         listening = self.dialog.pending or started <= self.dialog.until
         answer = self._recognize(data, started, now, pre, ended=ended)
+        if self._window:
+            self._window.finish()
+            if self.dialog.pending or self.dialog.name_ended is not None:
+                self._tail_at = round(self._count - (now - ended) * RATE) + 5 * BLOCK
+            else:
+                self._tail_at = None
         if (not self._previewed and not listening and
                 (answer or self.dialog.pending or self.dialog.name_ended is not None)):
             self.wake_signal = True
@@ -388,6 +512,9 @@ class Speech:
             else:
                 self.feedback = "没有分出清晰人声"
             self.notice = self.feedback
+            if self.dialog.kind:
+                logging.getLogger("companion").info(
+                    "收音状态：接话片段 %.2fs，%s，未转写", len(data) / RATE, self.feedback)
             return None
         # A TV presenter may have started this VAD segment. The reply
         # window is measured from the first verified speaker interval.
@@ -426,8 +553,23 @@ class Speech:
         # confirmation in the verified owner's audio.
         triggered = bool(call) and (heard_at is not None or call.strong or (window and call.in_reply) or any(
             self.keyword(part) or self.keyword(part, lead=6400) for part in match.parts(data)))
+        if self._window and not window and (triggered or (heard_at is not None and missing_address(text))):
+            when = heard_at if heard_at is not None else started
+            if heard_at is None and call and call.before and ended is not None:
+                when += (ended - started) * len(call.before) / max(1, len(text))
+            mark = self._count - round((now - when) * RATE)
+            self._recover(now, mark - self._window.samples, mark, before=True)
         answer = self.dialog.decide(text, started, now, triggered, ended=ended, score=match.score,
                                     heard_at=heard_at, words=words)
+        if self._window:
+            if re.sub(r"\W+", "", text) in CANCEL or (window and not self.dialog.kind):
+                self._window.clear()
+            if triggered or window or self._previewed:
+                logging.getLogger("companion").info(
+                    "收音状态：片段 %.2fs，转写 %d 字，%s，%s",
+                    len(data) / RATE, len(text),
+                    "接话" if window else ("实时唤醒" if self._previewed else "断句唤醒"),
+                    "等后文" if self.dialog.pending else ("只听到称呼" if self.dialog.name_ended is not None else "未采用"))
         if answer or self.dialog.pending:
             self.last_end = self.dialog.buffer.end if self.dialog.pending else (now if ended is None else ended)
             self.feedback = ""

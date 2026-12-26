@@ -8,6 +8,14 @@ import re
 import unicodedata
 
 _PUNCT = " \r\n，、。！？,.!?～~：:…"
+_CALL_FILLER = re.compile(r"(?:[哦噢喔嗯唔啊呀哈嗨呃额哎诶欸唉喂嘿]|那个|这个嘛|哈喽|hello)+", re.I)
+
+
+def interjection(text):
+    """Only around a vocative. Never discard an actual answer such as '嗯'."""
+    return bool(_CALL_FILLER.fullmatch("".join(ch for ch in text if ch not in _PUNCT)))
+
+
 _CANDIDATE = re.compile(r"[小晓肖笑筱孝][祥翔详湘香想响向]|小[西希曦夕溪熙强]|xiaogg", re.I)
 _REQUEST = re.compile(
     r"^(?:你|您|帮|麻烦|看[看一下]|我[想要在刚今这还现]|给我|再[来说明]|先|还在|在吗|在不在|能|"
@@ -43,6 +51,10 @@ def address(text, *, acoustic=False):
             continue
         name = m[0]
         guess = bool(_GUESS.fullmatch(name))
+        if not guess and interjection(left):
+            before = left = ""
+        if not left and not guess and interjection(right):
+            after = right = ""
         # A continuous "小祥帮我" can be split on the wrong side of 帮.
         # Limit the correction to a direct address followed by an actual request.
         if not left and not guess and right.startswith(("榜", "棒", "帮", "波放", "观")):
@@ -183,7 +195,8 @@ class TurnBuffer:
 
     def focus(self, score):
         self.anchor = score
-        self.past = deque((row for row in self.past if self.related(row.score)), maxlen=16)
+        self.past = deque((row for row in self.past if self.related(row.score)
+                           and not interjection(row.text)), maxlen=16)
 
     def expire(self, at):
         cutoff = at - self.lookback
@@ -195,8 +208,12 @@ class TurnBuffer:
 
     def remember(self, text, started, score=None, words=()):
         if self.lookback and safe_piece(text) and len(text) <= 300:
-            self.expire(started)
-            self.past.append(_Previous(started, text, score, words))
+            row = _Previous(started, text, score, words)
+            if self.past and self.past[-1].start > started:
+                self.past = deque(sorted([*self.past, row], key=lambda r: r.start), maxlen=16)
+            else:
+                self.expire(started)
+                self.past.append(row)
 
     def begin(self, kind, called, ended):
         self.expire(called)
