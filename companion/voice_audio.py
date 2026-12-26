@@ -6,6 +6,8 @@ import time
 from collections import deque
 from pathlib import Path
 
+from .voice_turn import TurnBuffer, address, safe_piece
+
 RATE = 16000
 BLOCK = 512
 WAKE = re.compile(r"^[，、。！？,.!?…\s]*([小晓肖笑筱孝][祥翔详湘香])([\s，、。！？,.!?～~：:…]*)")
@@ -37,29 +39,73 @@ def spoken_parts(text):
 class Conversation:
     """The start of the utterance determines eligibility, even for long answers."""
 
-    def __init__(self, seconds=5):
+    def __init__(self, seconds=5, *, lookback=0, pause=0):
         self.seconds = max(1.0, min(float(seconds), 15.0))
+        self.buffer = TurnBuffer(lookback, pause) if pause else None
         self.reset()
 
     def reset(self):
+        if self.buffer:
+            self.buffer.clear()
         self.until = 0
         self.kind = ""
         self.last_spoken = ""
 
     def played(self, text, now):
+        self.reset()
         self.last_spoken = re.sub(r"\W+", "", text)
         self.kind, self.until = "reply", now + self.seconds
 
-    def decide(self, text, started, now, keyword=False):
-        text = re.sub(r"\s+", " ", text).strip()
-        window = self.kind if started <= self.until else ""
-        prefix = WAKE.match(text)
-        if not window and not (keyword and prefix):
+    @property
+    def pending(self):
+        return bool(self.buffer and self.buffer.kind)
+
+    def tick(self, now, speaking):
+        if not self.buffer:
             return None
+        was_pending = self.pending
+        result = self.buffer.ready(now, speaking)
+        if was_pending and not self.pending:
+            self.reset()
+        elif not speaking and not self.pending and now > self.until + .32:
+            self.kind, self.until = "", 0
+        return result
+
+    def decide(self, text, started, now, keyword=False, *, ended=None, score=None):
+        text = re.sub(r"\s+", " ", text).strip()
+        ended = now if ended is None else ended
+        window = self.kind if self.pending or started <= self.until else ""
+        call = address(text)
+        if call and (keyword or (window and (call.strong or call.in_reply))):
+            text = call.corrected()
+        else:
+            call = None
+        prefix = WAKE.match(text) if call else None
+        if not window and not (keyword and call):
+            if self.buffer:
+                if re.sub(r"\W+", "", text) in CANCEL:
+                    self.buffer.clear()
+                elif text and text.strip(TRIM) and safe_piece(text):
+                    self.buffer.remember(text, started, score)
+            return None
+        if self.buffer:
+            if not self.pending:
+                self.buffer.focus(score)
+            elif not self.buffer.related(score) and re.sub(r"\W+", "", text) not in CANCEL:
+                return None
         if prefix:
             text = text[prefix.end():].strip()
             if not text.strip(TRIM):
-                self.kind, self.until = "wake", now + self.seconds
+                if self.pending:
+                    self.buffer.end = ended
+                    return None
+                if self.buffer and not window:
+                    self.buffer.expire(started)
+                    if self.buffer.past:
+                        self.kind = "wake"
+                        self.buffer.begin("wake", started, ended)
+                        return None
+                self.kind, self.until = window or "wake", now + self.seconds
                 return None
         if re.fullmatch(r"(?:在吗[\s，、。！？,.!?…]*){2,}(?:呃[。.]?)?", text):
             text = "在吗？"
@@ -67,9 +113,20 @@ class Conversation:
         if not flat or (len(flat) >= 3 and self.last_spoken.endswith(flat) and not prefix):
             return None
         kind = window or "wake"
-        self.reset()
-        if flat in CANCEL or len(text) > 300 or text.startswith(("/", "!", "！", "／", "[")):
+        if flat in CANCEL or len(text) > 300 or not safe_piece(text):
+            self.reset()
             return None
+        if self.buffer:
+            if not self.pending:
+                called = started
+                if call and call.before:
+                    called += (ended - started) * len(call.before) / max(1, len(text))
+                self.buffer.begin(kind, called, ended)
+                self.kind = kind
+            if not self.buffer.append(text, ended):
+                self.reset()
+            return None
+        self.reset()
         return {"kind": kind, "text": text}
 
 
@@ -101,7 +158,8 @@ class Speech:
             min_speech_duration=0.16, min_silence_duration=0.72, max_speech_duration=18)
         config.sample_rate = RATE
         self.vad = so.VoiceActivityDetector(config, buffer_size_in_seconds=24)
-        self.dialog = Conversation(cfg.get("reply_seconds", 5))
+        self.dialog = Conversation(cfg.get("reply_seconds", 5), lookback=cfg.get("context_seconds", 0),
+                                   pause=cfg.get("end_silence_seconds", 0))
         self.reset_audio()
 
     def reset(self):
@@ -115,14 +173,13 @@ class Speech:
         self._peak = 0.0
         self._short = None
         self.feedback = ""
+        self.last_end = None
 
-    def keyword(self, samples, prefix=False):
+    def keyword(self, samples, lead=9600):
         import numpy as np
-        # Fast connected speech can lose the final tone. ASR still needs the full name.
-        stream = self.kws.create_stream("x iǎo x @prefix" if prefix else None)
-        # Only check the beginning. A name in the middle of a sentence isn't a call.
-        stream.accept_waveform(RATE, np.zeros(9600, np.float32))
-        stream.accept_waveform(RATE, samples[:int(RATE * 1.8)])
+        stream = self.kws.create_stream()
+        stream.accept_waveform(RATE, np.zeros(lead, np.float32))
+        stream.accept_waveform(RATE, samples)
         stream.accept_waveform(RATE, np.zeros(11000, np.float32))
         stream.input_finished()
         while self.kws.is_ready(stream):
@@ -149,10 +206,11 @@ class Speech:
             samples, self._peak = gain_for_detection(samples, self._peak)
         self.vad.accept_waveform(samples)
         if self.vad.empty():
-            if len(self._raw) > 20 and not self.vad.is_speech_detected():
+            speaking = self.vad.is_speech_detected()
+            if len(self._raw) > 20 and not speaking:
                 while len(self._raw) > 20:
                     self._raw.popleft()
-            return None
+            return self.dialog.tick(now, speaking)
         segment = self.vad.front
         data = segment.samples
         offset = getattr(segment, "start", None)
@@ -164,6 +222,7 @@ class Speech:
             return None
         # Do not count the VAD's end-of-speech delay against the reply window.
         started = now - (len(data) / RATE + 0.72)
+        ended = now - .72
         pre = 0
         if offset is not None and self._raw:
             import numpy as np
@@ -171,11 +230,12 @@ class Speech:
             end = offset + len(data)
             if first <= offset and end <= self._count:
                 started = now - (self._count - offset) / RATE
+                ended = now - (self._count - end) / RATE
                 pre = min(4 * BLOCK, offset - first)
                 data = np.concatenate(self._raw)[offset - first - pre:end - first + 5 * BLOCK].copy()
-        return self._recognize(data, started, now, pre)
+        return self._recognize(data, started, now, pre, ended=ended)
 
-    def _recognize(self, data, started, now, pre=0):
+    def _recognize(self, data, started, now, pre=0, *, ended=None):
         match = self.guard.match(data)
         pending, self._short = self._short, None
         if (not match.passed and self.dialog.kind and started <= self.dialog.until
@@ -205,19 +265,20 @@ class Speech:
         # window is measured from the first verified speaker interval.
         if match.spans:
             started += max(0, match.spans[0][0] - pre) / RATE
-        window = self.dialog.kind and started <= self.dialog.until
+        window = self.dialog.pending or (self.dialog.kind and started <= self.dialog.until)
         # Only the verified person's speech can supply either the name or
         # the body. Don't let a TV line trigger an unrelated owner reply.
-        owner = match.parts(data)[0]
         text = match.transcribe(data, self.transcribe)
-        name = WAKE.match(text)
-        # A distinct "小祥，…" can be reliable when the short pinyin
-        # detector misses the final tone. Require both for ambiguous aliases.
-        triggered = not window and bool(name) and (
-            (name[1][-1] in "祥翔" and (name[2] or name.end() == len(text)))
-            or self.keyword(owner) or self.keyword(owner, prefix=True))
-        answer = self.dialog.decide(text, started, now, triggered)
-        if not answer:
+        call = address(text)
+        # Only an owner's segment containing a plausible direct address can
+        # trigger a call. Retry with a different frame alignment, not a partial word.
+        triggered = bool(call) and (call.strong or (window and call.in_reply) or any(
+            self.keyword(part) or self.keyword(part, lead=6400) for part in match.parts(data)))
+        answer = self.dialog.decide(text, started, now, triggered, ended=ended, score=match.score)
+        if answer or self.dialog.pending:
+            self.last_end = self.dialog.buffer.end if self.dialog.pending else (now if ended is None else ended)
+            self.feedback = ""
+        else:
             if not text:
                 self.feedback = "声纹已通过，未听清内容"
             elif not window:

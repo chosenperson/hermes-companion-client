@@ -306,6 +306,8 @@ class Companion:
         """game=在玩游戏；daily=日常模式下人在电脑前；None=离开、锁屏、隐私窗口或日常关闭。"""
         cfg = self.config
         params = self.state.get("client") or {}
+        if getattr(fg, "title", "") in {"陪玩 · 语音记录", "陪玩 · 声纹设置"}:
+            return None
         if is_locked(fg) or is_transient_window(fg) or idle_seconds() >= float(params.get("daily_idle_s", 300)):
             return None
         if not process_allowed(fg.process, cfg["allow_processes"], cfg["deny_processes"]):
@@ -537,10 +539,10 @@ def run_tray(app: Companion) -> None:
             return action()
         return pystray.MenuItem(text, invoke, **kw)
 
-    def open_voice_setup():
+    def open_voice_window(module):
         import subprocess
         config = getattr(app, "config_file", app_dir() / "config.json")
-        subprocess.Popen([sys.executable, "-X", "utf8", "-m", "companion.enroll",
+        subprocess.Popen([sys.executable, "-X", "utf8", "-m", module,
                           "--config", str(config)], cwd=app_dir(),
                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
@@ -558,8 +560,11 @@ def run_tray(app: Companion) -> None:
         pystray.Menu.SEPARATOR,
         item(f"让伙伴看一眼（{app.config['hotkey_look']}）", app.look_now),
         *([
-            item(lambda _i: f"游戏语音：{app.voice.status}（Ctrl+Alt+V 开关）", app.voice.toggle),
-            item(lambda _i: "改为仅游戏语音" if app.voice.manual else "本次在桌面和窗口游戏也启用语音",
+            item(lambda _i: f"语音唤醒「小祥」 · {'游戏和桌面' if app.voice.manual else '仅游戏'} · "
+                            f"{app.voice.status}（Ctrl+Alt+V 开关）", app.voice.toggle),
+            item("语音记录", lambda: open_voice_window("companion.voice_history"),
+                 visible=bool(app.voice.cfg.get("history_file")) and not getattr(sys, "frozen", False)),
+            item(lambda _i: "本次改为仅游戏语音" if app.voice.manual else "本次在桌面和窗口游戏也启用语音",
                  app.voice.toggle_manual),
             item(lambda _i: (f"接话测试 · {app.voice.trial_status}（点击取消）"
                              if app.voice.trial is not None else "测试接话一次（会发给伙伴）"),
@@ -568,9 +573,11 @@ def run_tray(app: Companion) -> None:
                  (app.voice.enabled and not app.paused and bool(app.state.get("enabled")))),
             pystray.MenuItem(lambda _i: f"上次接话测试 · {app.voice.trial_status}", None, enabled=False,
                              visible=lambda _i: app.voice.trial is None and bool(app.voice.trial_status)),
-            item("声纹设置与本机录音测试", open_voice_setup, visible=not getattr(sys, "frozen", False)),
+            item("声纹设置与本机录音测试", lambda: open_voice_window("companion.enroll"),
+                 visible=not getattr(sys, "frozen", False)),
         ] if app.voice else []),
-        item(lambda _i: "恢复截图" if app.paused else f"暂停截图（{app.config['hotkey_pause']}）", app.toggle_pause),
+        item(lambda _i: ("恢复" if app.paused else "暂停") + ("截图和语音" if app.voice else "截图")
+                        + f"（{app.config['hotkey_pause']}）", app.toggle_pause),
         pystray.Menu.SEPARATOR,
         item("退出", lambda: (app.stop(), icon.stop())),
     )

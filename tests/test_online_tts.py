@@ -65,6 +65,29 @@ def test_play_streams_and_drains_once(rig):
     rig.output.close.assert_called_once()
 
 
+def test_first_audio_at_tracks_only_the_first_accepted_write_of_each_call(rig, monkeypatch):
+    now = 10.0
+
+    def advance(chunk=None):
+        nonlocal now
+        now += 1 if chunk is None else 2
+
+    monkeypatch.setattr(online_tts, "time", SimpleNamespace(monotonic=lambda: now))
+    rig.output.start.side_effect = rig.output.write.side_effect = advance
+    rig.lines = [packet(b"ab"), packet(b"cd", 2)]
+    assert rig.player.first_audio_at is None
+    assert rig.player.play("甲", lambda: True)
+    assert rig.player.first_audio_at == 11.0
+    assert rig.player.play("乙", lambda: True)
+    assert rig.player.first_audio_at == 16.0
+    assert not rig.player.play("丙", lambda: False)
+    assert rig.player.first_audio_at is None
+    assert rig.player.play("丁", lambda: True)
+    rig.output.write.side_effect = OSError("offline")
+    assert not rig.player.play("戊", lambda: True)
+    assert rig.player.first_audio_at is None
+
+
 @pytest.mark.parametrize("lines", [
     [packet(b"abcd", 2)], [packet(b"abcd"), packet(b"", 2)], [packet(b"abcd"), b"data: [DONE]"],
     [packet(b"abc"), packet(b"d", 2)], [packet(b"ab"), packet(b"abcd", 2)],

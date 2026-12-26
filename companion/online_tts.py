@@ -76,6 +76,7 @@ class OnlineTTS:
 
     def __init__(self, cfg):
         self.opts = cfg["tts"]
+        self.first_audio_at: float | None = None
         self.rate = int(self.opts.get("sample_rate", 24000))
         self.gain = float(self.opts.get("playback_gain", 1.0))
         if not 0.0 < self.gain <= 1.0:
@@ -134,6 +135,7 @@ class OnlineTTS:
 
     def play(self, text, active) -> bool:
         """Interruptible even while HTTP waits. Only a fully drained utterance opens the mic."""
+        self.first_audio_at = None
         if not text.strip() or not active():
             return False
         import sounddevice as sd
@@ -183,7 +185,11 @@ class OnlineTTS:
                         import numpy as np
                         samples = np.frombuffer(chunk, dtype="<i2")
                         chunk = np.rint(samples * self.gain).astype("<i2").tobytes()
+                    # Time the start of the first write, but only publish it if the device accepted it.
+                    started = time.monotonic() if self.first_audio_at is None else None
                     output.write(chunk)
+                    if started is not None:
+                        self.first_audio_at = started
                 deadline = time.monotonic() + _GAP_TIMEOUT
             return False
         except Exception as exc:

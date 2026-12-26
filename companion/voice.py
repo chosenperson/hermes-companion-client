@@ -44,6 +44,7 @@ class Link:
         return data
 
     def send(self, message):
+        self.accepted_text = None
         r = self.http.post(self.url + "/text", json=message, timeout=(5, 12), allow_redirects=False)
         r.raise_for_status()
         response = r.json()
@@ -51,6 +52,7 @@ class Link:
             return False
         if r.status_code not in (200, 202) or response.get("accepted") is not True:
             raise ValueError("Voice text not accepted")
+        self.accepted_text = response.get("accepted_text") or message["text"]
         return True
 
 
@@ -68,7 +70,7 @@ _NO_FOCUS = "暂时没有活动窗口"
 _MENU = "请收起菜单并切回普通窗口"
 
 
-def _window_block(app, fg, *, trial=False):
+def _window_block(app, fg, *, trial=False, desktop=False):
     if app.paused or app._stop.is_set() or not app.state.get("enabled"):
         return "陪玩暂停或已关闭"
     cfg = app.config
@@ -76,17 +78,20 @@ def _window_block(app, fg, *, trial=False):
         return "电脑已锁定" if fg.process else _NO_FOCUS
     if fg.title == "陪玩 · 声纹设置":
         return "请关闭声纹设置"
+    if fg.title == "陪玩 · 语音记录" and not desktop:
+        return "查看记录时暂停收音"
     if not process_allowed(fg.process, cfg["allow_processes"], cfg["deny_processes"]):
         return "隐私窗口，请切回普通窗口"
-    if is_transient_window(fg) and not (trial and _trial_tray(fg)):
+    if is_transient_window(fg) and not ((trial or desktop) and _trial_tray(fg)):
         return _MENU
-    if idle_seconds() >= float((app.state.get("client") or {}).get("daily_idle_s", 300)):
+    if (cfg.get("voice", {}).get("pause_when_idle", True)
+            and idle_seconds() >= float((app.state.get("client") or {}).get("daily_idle_s", 300))):
         return "电脑处于空闲状态"
     return ""
 
 
 def allowed(app, fg, manual):
-    if _window_block(app, fg):
+    if _window_block(app, fg, desktop=bool(manual and app.config.get("voice", {}).get("desktop_wake"))):
         return False
     if manual:
         return True
@@ -108,8 +113,9 @@ class Voice:
         self.app = app
         self.cfg = app.config["voice"]
         self.enabled = bool(self.cfg.get("enabled"))
-        self.manual = False
-        self.status = "等待游戏" if self.enabled else "关"
+        self.manual = bool(self.cfg.get("desktop_wake"))
+        self.status = "等待陪玩" if self.enabled else "关"
+        self.waiting = {}
         self.generation = 0
         self.online = 0
         self.bounds = None
@@ -120,6 +126,7 @@ class Voice:
         self.trial = None
         self.trial_status = ""
         self.trial_block = ""
+        self.retry_at = 0.
 
     def start(self):
         for name, fn in (("voice-down", self.poll), ("voice-up", self.send), ("voice-local", self.run)):
@@ -127,10 +134,9 @@ class Voice:
 
     def toggle(self):
         self.enabled = not self.enabled
-        self.manual = False
         self.invalidate()
-        self.status = "等待游戏" if self.enabled else "关"
-        log.info("本机游戏语音：%s", self.status)
+        self.status = "等待陪玩" if self.enabled else "关"
+        log.info("本机语音：%s", self.status)
 
     def toggle_manual(self):
         self.manual = not self.manual
@@ -141,6 +147,7 @@ class Voice:
     def invalidate(self):
         self.generation += 1
         self.online = 0
+        self.waiting.clear()
 
     def toggle_trial(self):
         """Request one real reply from the existing audio thread, or cancel it."""
@@ -152,14 +159,14 @@ class Voice:
             self.invalidate()
             self.trial = self.generation
 
-    def eligible(self, trial=False):
+    def eligible(self, trial=False, *, receiving=False):
         if trial != (self.trial is not None):
             return False
         if not self.enabled or self.stop.is_set():
             return False
         try:
             if trial:
-                self.trial_block = _window_block(self.app, foreground(), trial=True)
+                self.trial_block = _window_block(self.app, foreground(), trial=True, desktop=receiving)
                 if self.trial_block:
                     return False
             elif self.app.paused or not self.app.state.get("enabled") or not allowed(self.app, foreground(), self.manual):
@@ -180,41 +187,94 @@ class Voice:
         return generation == self.generation and time.monotonic() < self.online and self.eligible()
 
     def poll(self):
-        cursor, epoch, link = "", -1, None
+        # A previous long poll can still be blocked for 12 s after a privacy
+        # pause. Permit one replacement; old generations never queue replies.
+        workers = {}
         while not self.stop.is_set():
-            if not self.eligible():
-                self.stop.wait(0.4)
-                continue
-            try:
-                if link is None:
-                    link = Link(self.app.config)
-                if epoch != self.generation:
-                    epoch, cursor = self.generation, ""
+            workers = {k: t for k, t in workers.items() if t.is_alive()}
+            epoch = self.generation
+            if (epoch not in workers and len(workers) < 2
+                    and time.monotonic() >= self.retry_at and self.eligible()):
+                worker = threading.Thread(target=self._receive, args=(epoch,), name="voice-events", daemon=True)
+                workers[epoch] = worker
+                worker.start()
+            self.stop.wait(.20)
+
+    def _receive(self, epoch):
+        cursor = ""
+        try:
+            link = Link(self.app.config)
+            while epoch == self.generation and self.eligible():
                 data = link.poll(cursor)
                 if epoch != self.generation or not self.eligible():
-                    cursor = ""
-                    continue
+                    return
                 if not data.get("enabled"):
+                    self.retry_at = time.monotonic() + 2
                     self.invalidate()
-                    self.stop.wait(2)
-                    continue
+                    return
                 cursor = data["cursor"]
                 self.online = time.monotonic() + 27
                 for event in data.get("messages", []):
                     text = str(event["text"]).strip()
                     if text and not self.incoming.full():
-                        self.incoming.put_nowait((epoch, time.monotonic(), text))
-            except Exception as exc:
-                if epoch == self.generation:
-                    self.invalidate()
+                        self.incoming.put_nowait((epoch, time.monotonic(), event))
+        except Exception as exc:
+            if epoch == self.generation:
+                self.retry_at = time.monotonic() + 5
+                self.invalidate()
                 log.warning("语音接收不可用：%s", type(exc).__name__)
-                self.stop.wait(5)
+
+    def _record(self, kind, text, turn, detail=""):
+        if not self.cfg.get("history_file"):
+            return
+        try:
+            from .voice_history import record
+            if record(self.cfg, kind, text, turn_id=turn, detail=detail):
+                return
+        except Exception:
+            pass
+        log.warning("本机语音记录暂时不可写")
+
+    def _submit(self, link, message, ended):
+        started = time.monotonic()
+        turn = message["id"]
+        try:
+            if not link.send(message):
+                return False
+        except Exception:
+            self._record("failed", message["text"], turn)
+            raise
+        ack = time.monotonic()
+        if len(self.waiting) >= 12:
+            self.waiting.pop(next(iter(self.waiting), ""), None)
+        self.waiting[turn] = (ended or started, started, ack)
+        self._record("user", getattr(link, "accepted_text", None) or message["text"], turn)
+        log.info("语音文字已接收（%s），停顿和本机处理约 %.2fs，提交 %.2fs",
+                 message["kind"], started - (ended or started), ack - started)
+        return True
+
+    def _play_reply(self, event, arrival, active, fallback=""):
+        turn = str(event.get("reply_to") or fallback)
+        timing = self.waiting.pop(turn, None)
+        detail = ""
+        if timing:
+            ended, started, ack = timing
+            detail = f"停顿和本机处理 {started-ended:.1f} 秒 · 提交 {ack-started:.1f} 秒 · 等回复 {arrival-ack:.1f} 秒"
+        self._record("assistant", str(event["text"]), turn or str(event.get("id") or ""), detail)
+        play_at = time.monotonic()
+        played = self.speech.speak(str(event["text"]), active)
+        first = getattr(getattr(self.speech, "tts", None), "first_audio_at", None)
+        if played and first and first >= play_at:
+            log.info("语音播报耗时：回传到首音 %.2fs，播报 %.2fs", first-arrival, time.monotonic()-first)
+            if timing:
+                log.info("语音接话耗时：等回复 %.2fs，说完到首音约 %.2fs", arrival-ack, first-ended)
+        return played
 
     def send(self):
         link = None
         while not self.stop.is_set():
             try:
-                epoch, created, message = self.outgoing.get(timeout=0.5)
+                epoch, created, message, ended = self.outgoing.get(timeout=0.5)
             except queue.Empty:
                 continue
             try:
@@ -222,9 +282,7 @@ class Voice:
                     link = Link(self.app.config)
                 if (self.active(epoch) and time.monotonic() - created < 4 and self.speech is not None
                         and self.speech.guard.ready()):
-                    if link.send(message):
-                        log.info("语音文字已接收（%s）", message["kind"])
-                    else:
+                    if not self._submit(link, message, ended):
                         log.info("已滤除背景语音")
             except Exception as exc:
                 # A lost response doesn't prove the server didn't receive it.
@@ -237,9 +295,10 @@ class Voice:
     def try_reply(self, epoch):
         """Only the user's verified reply is posted. Never send the local cue."""
         from .microphone import Microphone
+        receiving = False
 
         def active():
-            return self.generation == epoch and self.eligible(trial=True)
+            return self.generation == epoch and self.eligible(trial=True, receiving=receiving)
 
         def ready_to_play():
             # Focus may move again during model loading or an HTTPS request.
@@ -284,7 +343,7 @@ class Voice:
                 answer = speech.feed(samples, now)
                 if answer or now >= until + 17:
                     break
-                if now >= until + .32 and not speech.vad.is_speech_detected():
+                if now >= speech.dialog.until + .32 and not speech.dialog.pending and not speech.vad.is_speech_detected():
                     break
         if not active():
             return self.trial_block or "已取消"
@@ -294,8 +353,10 @@ class Voice:
         if not speech.guard.ready():
             return "声纹不可用，未发送"
         self.trial_status = "发送中"
-        if not link.send(dict(answer, id=uuid.uuid4().hex)):
+        turn = uuid.uuid4().hex
+        if not self._submit(link, dict(answer, id=turn), getattr(speech, "last_end", None)):
             return "已滤除背景声"
+        receiving = True
         self.trial_status = "已提交，等回复"
         deadline = time.monotonic() + 75
         while active() and time.monotonic() < deadline:
@@ -303,14 +364,20 @@ class Voice:
             if not state["enabled"] or not active():
                 break
             if state["messages"]:
-                reply = state["messages"][0]["text"]
+                reply = state["messages"][0]
                 self.trial_status = "播放回复"
-                return "已接上" if speech.speak(reply, active) else "已收到，播放中断"
+                return "已接上" if self._play_reply(reply, time.monotonic(), active, turn) else "已收到，播放中断"
         return "已提交，未播到回复"
 
     def listen(self, epoch):
         from .microphone import Microphone
 
+        # Keep receiving and recording replies while the reader is open.
+        if foreground().title == "陪玩 · 语音记录":
+            self.status = "查看记录，暂停收音"
+            self.speech.reset()
+            self.stop.wait(.20)
+            return
         if not self.speech.guard.ready():
             self.status = "等待录入声纹，仅播报"
             self.speech.reset()
@@ -318,28 +385,35 @@ class Voice:
             return
         self.status = "听唤醒词"
         with Microphone(self.cfg) as mic:
+            if getattr(self, "_last_ready", None) != epoch:
+                log.info("语音唤醒麦克风已就绪（%s）", "游戏和桌面" if self.manual else "仅游戏")
+                self._last_ready = epoch
             pending = None
             check = 0
             while True:
                 now = time.monotonic()
                 if not self.incoming.empty():
                     pending = pending or now
-                    if not self.speech.vad.is_speech_detected() or now - pending >= 1.5:
+                    if (not self.speech.dialog.pending and not self.speech.vad.is_speech_detected()) or now - pending >= 18:
                         self.speech.reset()
                         return
                 if now >= check:
-                    if not self.active(epoch) or not self.speech.guard.ready():
+                    if (not self.active(epoch) or foreground().title == "陪玩 · 语音记录"
+                            or not self.speech.guard.ready()):
                         self.speech.reset()
                         return
-                    self.status = "等你接话" if now < self.speech.dialog.until else "听唤醒词"
+                    self.status = ("等你说完" if self.speech.dialog.pending else
+                                   "等你接话" if now < self.speech.dialog.until else "听「小祥」")
                     check = now + 0.12
                 samples, lost = mic.read()
                 if lost:
-                    self.speech.reset_audio()
+                    self.speech.reset()
                     continue
                 result = self.speech.feed(samples, time.monotonic())
-                if result and self.active(epoch) and not self.outgoing.full():
-                    self.outgoing.put_nowait((epoch, time.monotonic(), dict(result, id=uuid.uuid4().hex)))
+                if (result and self.active(epoch) and foreground().title != "陪玩 · 语音记录"
+                        and not self.outgoing.full()):
+                    self.outgoing.put_nowait((epoch, time.monotonic(), dict(result, id=uuid.uuid4().hex),
+                                              self.speech.last_end))
 
     def run(self):
         engaged = False
@@ -361,23 +435,27 @@ class Voice:
                             self.speech.reset()
                         self.trial = None
                     continue
-                if not self.eligible():
+                eligible = self.eligible()
+                preload = self.enabled and self.manual and self.app.state.get("enabled") and not self.app.paused
+                if self.speech is None and (eligible or preload):
+                    # Loading the local models does not open the microphone.
+                    self.status = "加载本地模型"
+                    self.speech = Speech(self.cfg)
+                    log.info("本机语音模型已就绪")
+                    continue
+                if not eligible:
                     if engaged and self.trial is None:
                         self.invalidate()
                         if self.speech:
                             self.speech.reset()
                     engaged = False
                     self.status = "关" if not self.enabled else "等待游戏或恢复"
+                    if self.enabled and self.manual:
+                        self.status = _window_block(self.app, foreground(), desktop=True) or "暂停收音"
                     self.stop.wait(0.25)
                     continue
                 engaged = True
                 epoch = self.generation
-                if self.speech is None:
-                    # Load in parallel with the first long poll, not afterwards.
-                    self.status = "加载本地模型"
-                    self.speech = Speech(self.cfg)
-                    log.info("本机语音模型已就绪")
-                    continue
                 if not self.active(epoch):
                     self.status = "等待语音连接"
                     if self.speech:
@@ -387,15 +465,15 @@ class Voice:
                 if self.incoming.empty():
                     self.listen(epoch)
                     continue
-                source, arrival, text = self.incoming.get_nowait()
+                source, arrival, event = self.incoming.get_nowait()
                 if source != epoch or time.monotonic() - arrival > 40:
                     continue
                 self.status = "播报中"
-                if text is None:
+                if event is None:
                     self.speech.speak("刚才那句没确认收到。", lambda: self.active(epoch))
                     self.speech.reset()
                 else:
-                    self.speech.speak(text, lambda: self.active(epoch))
+                    self._play_reply(event, arrival, lambda: self.active(epoch))
             except Exception as exc:
                 self.status = "设备或语音模型异常"
                 log.warning("本机语音异常：%s", type(exc).__name__)
