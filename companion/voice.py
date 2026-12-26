@@ -236,7 +236,7 @@ class Voice:
 
     def try_reply(self, epoch):
         """Only the user's verified reply is posted. Never send the local cue."""
-        from .microphone import Microphone, gain_for_detection
+        from .microphone import Microphone
 
         def active():
             return self.generation == epoch and self.eligible(trial=True)
@@ -270,18 +270,16 @@ class Voice:
             return self.trial_block or "已取消"
         self.trial_status = "播报中"
         self.trial_block = ""
-        if not speech.speak("我在", active):
+        if not speech.speak("接话测试，现在请说。", active):
             return self.trial_block or "播报中断"
         self.trial_status = "等你接话"
         until = speech.dialog.until
-        peak = 0.0
         answer = None
         with Microphone(self.cfg) as mic:
             while active() and speech.dialog.kind == "reply":
                 samples, lost = mic.read()
                 if lost:
                     return "录音中断"
-                samples, peak = gain_for_detection(samples, peak)
                 now = time.monotonic()
                 answer = speech.feed(samples, now)
                 if answer or now >= until + 17:
@@ -290,8 +288,11 @@ class Voice:
                     break
         if not active():
             return self.trial_block or "已取消"
-        if not answer or answer["kind"] != "reply" or not speech.guard.ready():
-            return "没有确认接话，未发送"
+        if not answer or answer["kind"] != "reply":
+            reason = getattr(speech, "feedback", "") or "未检测到完整人声"
+            return reason + "，未发送"
+        if not speech.guard.ready():
+            return "声纹不可用，未发送"
         self.trial_status = "发送中"
         if not link.send(dict(answer, id=uuid.uuid4().hex)):
             return "已滤除背景声"
@@ -308,7 +309,7 @@ class Voice:
         return "已提交，未播到回复"
 
     def listen(self, epoch):
-        from .microphone import Microphone, gain_for_detection
+        from .microphone import Microphone
 
         if not self.speech.guard.ready():
             self.status = "等待录入声纹，仅播报"
@@ -317,7 +318,7 @@ class Voice:
             return
         self.status = "听唤醒词"
         with Microphone(self.cfg) as mic:
-            peak, pending = 0.0, None
+            pending = None
             check = 0
             while True:
                 now = time.monotonic()
@@ -334,9 +335,8 @@ class Voice:
                     check = now + 0.12
                 samples, lost = mic.read()
                 if lost:
-                    self.speech.vad.reset()
+                    self.speech.reset_audio()
                     continue
-                samples, peak = gain_for_detection(samples, peak)
                 result = self.speech.feed(samples, time.monotonic())
                 if result and self.active(epoch) and not self.outgoing.full():
                     self.outgoing.put_nowait((epoch, time.monotonic(), dict(result, id=uuid.uuid4().hex)))

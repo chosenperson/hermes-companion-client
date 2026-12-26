@@ -121,8 +121,9 @@ def fake_speech(result):
     speech = object.__new__(va.Speech)
     speech.guard = NS(match=lambda x: result)
     speech.dialog = va.Conversation()
-    speech.vad = NS(accept_waveform=lambda x: None, empty=lambda: False, pop=lambda: None,
+    speech.vad = NS(accept_waveform=lambda x: None, empty=lambda: False, pop=lambda: None, reset=lambda: None,
                     front=NS(samples=np.arange(va.RATE * 3, dtype=np.float32)))
+    speech.reset_audio()
     speech.keyword = lambda *_a, **_kw: True
     return speech
 
@@ -156,6 +157,69 @@ def test_tv_speaking_first_cannot_extend_reply_window():
     assert speech.feed([], 19) is None
     speech.dialog.played("我在", 20)
     assert speech.feed([], 26.5) == {"kind": "reply", "text": "我准备好了"}
+
+
+def test_ctx_uses_original_quiet_samples_and_actual_speech_start():
+    speech = fake_speech(Match(True, .68, .50))
+    speech.dialog.played("试试看", 1)
+    block = va.BLOCK
+    quiet = np.sin(np.arange(block, dtype=np.float32)) * .001
+    observed = []
+    speech.vad.accept_waveform = lambda d: observed.append(d)
+    speech.vad.is_speech_detected = lambda: True
+    speech.vad.empty = lambda: len(observed) < 47
+    speech.vad.front = NS(start=6 * block, samples=np.zeros(15 * block))
+    def transcribe(data):
+        # 0.48 seconds of VAD + 4 blocks before + 5 after.
+        assert len(data) == 24 * block
+        assert np.allclose(data[:block], quiet)
+        return "在吗？"
+    speech.transcribe = transcribe
+    for i in range(47):
+        result = speech.feed(quiet, 5.7 + (i+1) * block / va.RATE)
+    assert np.std(observed[-1]) > np.std(quiet)
+    assert result == {"kind": "reply", "text": "在吗？"}
+    speech.reset_audio()
+    assert not speech._raw and not speech._count and speech._short is None
+
+
+@pytest.mark.parametrize("line,expected", [
+    ("在吗在吗在吗？", "在吗？"), ("在吗？在吗？在吗？呃。", "在吗？"),
+    ("在吗？我要出门了。", "在吗？我要出门了。"), ("小祥，你在吗？", "你在吗？"),
+])
+def test_repeat_greetings_and_optional_name_during_reply(line, expected):
+    dialog = va.Conversation()
+    dialog.played("提示", 10)
+    assert dialog.decide(line, 11, 12) == {"text": expected, "kind": "reply"}
+
+
+@pytest.mark.parametrize("combined", [Match(True, .62, .48),
+                                      Match(True, .68, .50, True, "isolated", 2, ((0,16000),)),
+                                      Match(False, .18, .48, reason="different")])
+def test_two_near_misses_must_pass_a_fresh_single_speaker_check(combined):
+    near = Match(False, .45, .50, reason="different")
+    speech = fake_speech(near)
+    speech.guard.match = lambda d: combined if len(d) > va.RATE else near
+    speech.dialog.played("测试", 2)
+    speech.transcribe = lambda d: "在吗在吗" if combined.passed and combined.speakers == 1 else pytest.fail()
+    data = np.ones(12000, np.float32)
+    assert speech._recognize(data, 3, 4.5) is None
+    result = speech._recognize(data, 4.5, 6)
+    if combined.passed and combined.speakers == 1:
+        assert result == {"kind": "reply", "text": "在吗？"}
+    else:
+        assert result is None
+
+
+def test_different_voice_is_not_joined_to_next_verified_reply():
+    low = Match(False, .17, .50, reason="different")
+    speech = fake_speech(low)
+    speech.dialog.played("测试", 1)
+    assert not speech._recognize(np.ones(14000), 1.2, 2.5)
+    assert speech._short is None
+    speech.guard.match = lambda _: Match(True, .62, .50)
+    speech.transcribe = lambda x: "在吗" if len(x) == 12000 else pytest.fail()
+    assert speech._recognize(np.ones(12000), 3, 4.5)["text"] == "在吗"
 
 
 def sample_app():
@@ -229,7 +293,7 @@ def test_one_shot_trial_isolated_and_bounded(monkeypatch, case):
     monkeypatch.setattr(v, "Link", FakeLink)
     class FakeMic:
         def __init__(self, cfg):
-            assert heard == ["我在"] and case not in ("failed_playback", "missing", "disconnected")
+            assert heard == ["接话测试，现在请说。"] and case not in ("failed_playback", "missing", "disconnected")
         def __enter__(self):
             return self
         def __exit__(self, *args):
@@ -266,8 +330,8 @@ def test_one_shot_trial_isolated_and_bounded(monkeypatch, case):
         assert set(sent[0]) == {"id", "kind", "text"}
     else:
         assert sent == []
-    assert heard == (["我在", "听见了"] if case == "reply" else
-                     [] if case in ("missing", "disconnected") else ["我在"])
+    assert heard == (["接话测试，现在请说。", "听见了"] if case == "reply" else
+                     [] if case in ("missing", "disconnected") else ["接话测试，现在请说。"])
     assert (voice.trial_status == "已接上") == (case == "reply")
     assert len(calls) <= 6
 
@@ -327,7 +391,7 @@ def test_trial_rechecks_focus_after_live_subscription(monkeypatch, target):
     voice.toggle_trial()
     result = voice.try_reply(voice.trial)
     if target in ("menu", "empty"):
-        assert cues == ["我在"] and result == "播报中断"
+        assert cues == ["接话测试，现在请说。"] and result == "播报中断"
     else:
         assert cues == []
         assert {"locked": "锁定", "private": "隐私", "offline": "服务端"}[target] in result
