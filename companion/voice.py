@@ -90,6 +90,8 @@ class Voice:
         self.outgoing = queue.Queue(maxsize=1)
         self.speech = None
         self.stop = app._stop
+        self.trial = None
+        self.trial_status = ""
 
     def start(self):
         for name, fn in (("voice-down", self.poll), ("voice-up", self.send), ("voice-local", self.run)):
@@ -112,11 +114,23 @@ class Voice:
         self.generation += 1
         self.online = 0
 
-    def eligible(self):
+    def toggle_trial(self):
+        """Request one real reply from the existing audio thread, or cancel it."""
+        if self.trial is not None:
+            self.invalidate()
+            self.trial_status = "取消中"
+        elif self.enabled and not self.app.paused and self.app.state.get("enabled"):
+            self.trial_status = "准备中"
+            self.invalidate()
+            self.trial = self.generation
+
+    def eligible(self, trial=False):
+        if trial != (self.trial is not None):
+            return False
         if not self.enabled or self.stop.is_set() or self.app.paused or not self.app.state.get("enabled"):
             return False
         try:
-            if not allowed(self.app, foreground(), self.manual):
+            if not allowed(self.app, foreground(), self.manual or trial):
                 return False
             if self.cfg.get("profile_file"):
                 from .voiceprint import _setup_running
@@ -184,6 +198,70 @@ class Voice:
                     if not self.incoming.full():
                         self.incoming.put_nowait((epoch, time.monotonic(), None))
 
+    def try_reply(self, epoch):
+        """Only the user's verified reply is posted. Never send the local cue."""
+        from .microphone import Microphone, gain_for_detection
+
+        def active():
+            return self.generation == epoch and self.eligible(trial=True)
+
+        # A menu is a transient window. Allow it to close before checking privacy.
+        for _ in range(12):
+            if active() or self.generation != epoch or self.stop.wait(.1):
+                break
+        if not active():
+            return "请回普通窗口后重试"
+        if self.speech is None:
+            self.speech = Speech(self.cfg)
+        speech = self.speech
+        if not speech.guard.ready():
+            return "请先录入声纹"
+        if not active():
+            return "已取消"
+        # Isolate normal game events from this one exchange on the same chat.
+        source = self.app.config["source"][:38] + "-test-" + uuid.uuid4().hex[:8]
+        link = Link(dict(self.app.config, source=source))
+        state = link.poll("")
+        if not state["enabled"] or not active():
+            return "已停止"
+        self.trial_status = "播报中"
+        if not speech.speak("我在", active):
+            return "播报中断"
+        self.trial_status = "等你接话"
+        until = speech.dialog.until
+        peak = 0.0
+        answer = None
+        with Microphone(self.cfg) as mic:
+            while active() and speech.dialog.kind == "reply":
+                samples, lost = mic.read()
+                if lost:
+                    return "录音中断"
+                samples, peak = gain_for_detection(samples, peak)
+                now = time.monotonic()
+                answer = speech.feed(samples, now)
+                if answer or now >= until + 17:
+                    break
+                if now >= until + .32 and not speech.vad.is_speech_detected():
+                    break
+        if not active():
+            return "已取消"
+        if not answer or answer["kind"] != "reply" or not speech.guard.ready():
+            return "没有确认接话，未发送"
+        self.trial_status = "发送中"
+        if not link.send(dict(answer, id=uuid.uuid4().hex)):
+            return "已滤除背景声"
+        self.trial_status = "已提交，等回复"
+        deadline = time.monotonic() + 75
+        while active() and time.monotonic() < deadline:
+            state = link.poll(state["cursor"])
+            if not state["enabled"] or not active():
+                break
+            if state["messages"]:
+                reply = state["messages"][0]["text"]
+                self.trial_status = "播放回复"
+                return "已接上" if speech.speak(reply, active) else "已收到，播放中断"
+        return "已提交，未播到回复"
+
     def listen(self, epoch):
         from .microphone import Microphone, gain_for_detection
 
@@ -222,8 +300,24 @@ class Voice:
         engaged = False
         while not self.stop.is_set():
             try:
+                if self.trial is not None:
+                    epoch = self.trial
+                    engaged = False
+                    try:
+                        self.trial_status = self.try_reply(epoch)
+                    except Exception as exc:
+                        log.warning("接话测试中断：%s", type(exc).__name__)
+                        self.trial_status = "中断，不自动重发"
+                    finally:
+                        if self.generation != epoch:
+                            self.trial_status = "已取消"
+                        log.info("接话测试：%s", self.trial_status)
+                        if self.speech:
+                            self.speech.reset()
+                        self.trial = None
+                    continue
                 if not self.eligible():
-                    if engaged:
+                    if engaged and self.trial is None:
                         self.invalidate()
                         if self.speech:
                             self.speech.reset()

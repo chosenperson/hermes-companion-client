@@ -77,6 +77,9 @@ class OnlineTTS:
     def __init__(self, cfg):
         self.opts = cfg["tts"]
         self.rate = int(self.opts.get("sample_rate", 24000))
+        self.gain = float(self.opts.get("playback_gain", 1.0))
+        if not 0.0 < self.gain <= 1.0:
+            raise ValueError("Invalid playback gain")
         target = urlsplit(self.opts["endpoint"])
         if target.scheme != "https" or not target.hostname or target.username is not None:
             raise ValueError("TTS requires HTTPS")
@@ -173,7 +176,14 @@ class OnlineTTS:
                         output.start()
                         if not active():
                             return False
-                    output.write(pcm[i:min(i + block, size)])
+                    chunk = pcm[i:min(i + block, size)]
+                    if self.gain < 1.0:
+                        # Adjust only this PCM stream. Never change the Windows
+                        # master volume, another process, or the microphone.
+                        import numpy as np
+                        samples = np.frombuffer(chunk, dtype="<i2")
+                        chunk = np.rint(samples * self.gain).astype("<i2").tobytes()
+                    output.write(chunk)
                 deadline = time.monotonic() + _GAP_TIMEOUT
             return False
         except Exception as exc:

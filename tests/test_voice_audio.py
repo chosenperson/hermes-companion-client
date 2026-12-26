@@ -148,6 +148,16 @@ def test_mixed_speech_filters_before_wake_and_reply():
     assert speech.feed([], 19)["kind"] == "reply"
 
 
+def test_tv_speaking_first_cannot_extend_reply_window():
+    speech = fake_speech(Match(True, .71, .50, True, "isolated", 2, ((32000, 48000),)))
+    speech.transcribe = lambda _: "我准备好了"
+    speech.dialog.played("我在", 11)
+    # This 3-second clip starts at 15.28. Only the last second is the owner.
+    assert speech.feed([], 19) is None
+    speech.dialog.played("我在", 20)
+    assert speech.feed([], 26.5) == {"kind": "reply", "text": "我准备好了"}
+
+
 def sample_app():
     app = NS(config=dict(voice=dict(enabled=True), allow_processes=[], deny_processes=["secret.exe"],
                          non_game_processes=["browser.exe"]),
@@ -187,6 +197,95 @@ def test_missing_profile_does_not_open_input(monkeypatch):
     monkeypatch.setattr(mic, "Microphone", lambda *a: pytest.fail("no enrollment"))
     voice.listen(0)
     assert "仅播报" in voice.status
+
+
+@pytest.mark.parametrize("case", ["reply", "silent", "missing", "failed_playback", "cancel", "lost",
+                                  "filtered", "locked", "timeout", "disconnected", "send_error"])
+def test_one_shot_trial_isolated_and_bounded(monkeypatch, case):
+    app = sample_app()
+    app.config["source"] = "regular"
+    voice = app.voice
+    voice.manual = False
+    monkeypatch.setattr(v, "idle_seconds", lambda: 1)
+    monkeypatch.setattr(v, "foreground", lambda: Foreground(process="browser.exe"))
+    now = [100.0]
+    monkeypatch.setattr(v, "time", NS(monotonic=lambda: now[0]))
+    sent, heard, calls = [], [], []
+    class FakeLink:
+        def __init__(self, config):
+            assert config["source"].startswith("regular-test-")
+        def poll(self, cursor):
+            calls.append(cursor)
+            if cursor:
+                assert sent
+                now[0] += 15
+            messages = [] if not cursor or case == "timeout" else [{"text": "听见了"}, {"text": "第二条"}]
+            return dict(enabled=case != "disconnected", cursor="next", messages=messages)
+        def send(self, data):
+            sent.append(data)
+            if case == "send_error":
+                raise TimeoutError
+            return case != "filtered"
+    monkeypatch.setattr(v, "Link", FakeLink)
+    class FakeMic:
+        def __init__(self, cfg):
+            assert heard == ["我在"] and case not in ("failed_playback", "missing", "disconnected")
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+        def read(self):
+            now[0] += .5
+            assert now[0] <= 106
+            if case == "cancel":
+                voice.toggle_trial()
+            if case == "locked":
+                monkeypatch.setattr(v, "foreground", lambda: Foreground(process="secret.exe"))
+            return np.zeros(512, dtype=np.float32), case == "lost"
+    monkeypatch.setattr(mic, "Microphone", FakeMic)
+    dialog = va.Conversation(5)
+    def speak(text, active):
+        assert active()
+        heard.append(text)
+        dialog.played(text, now[0])
+        return case != "failed_playback"
+    def feed(samples, at):
+        return None if case == "silent" else dialog.decide("我准备好了", at - .3, at)
+    def reset():
+        dialog.reset()
+        voice.stop.set()  # Run exactly one pass of the audio loop.
+    voice.speech = NS(guard=NS(ready=lambda: case != "missing"), speak=speak, reset=reset, dialog=dialog,
+                      feed=feed, vad=NS(is_speech_detected=lambda: False))
+    voice.toggle_trial()
+    assert not voice.eligible() and voice.eligible(trial=True)
+    voice.run()
+    assert voice.trial is None and not voice.manual and not dialog.kind
+    assert app.config["source"] == "regular" and not voice.eligible(trial=True)
+    if case in ("reply", "timeout", "filtered", "send_error"):
+        assert len(sent) == 1 and sent[0]["text"] == "我准备好了" and sent[0]["kind"] == "reply"
+        assert set(sent[0]) == {"id", "kind", "text"}
+    else:
+        assert sent == []
+    assert heard == (["我在", "听见了"] if case == "reply" else
+                     [] if case in ("missing", "disconnected") else ["我在"])
+    assert (voice.trial_status == "已接上") == (case == "reply")
+    assert len(calls) <= 6
+
+
+def test_trial_does_not_start_or_enable_voice_while_paused_or_disabled():
+    app = sample_app()
+    app.voice.manual = True
+    app.paused = True
+    app.voice.toggle_trial()
+    assert app.voice.trial is None
+    app.paused = False
+    app.state["enabled"] = False
+    app.voice.toggle_trial()
+    assert app.voice.trial is None and app.voice.manual
+    app.state["enabled"] = True
+    app.voice.toggle()
+    app.voice.toggle_trial()
+    assert app.voice.trial is None and not app.voice.enabled
 
 
 @pytest.mark.parametrize("status,resp,expected", [(200, {"filtered": True, "accepted": False}, False),

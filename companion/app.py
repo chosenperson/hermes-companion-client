@@ -561,6 +561,13 @@ def run_tray(app: Companion) -> None:
             item(lambda _i: f"游戏语音：{app.voice.status}（Ctrl+Alt+V 开关）", app.voice.toggle),
             item(lambda _i: "改为仅游戏语音" if app.voice.manual else "本次在桌面和窗口游戏也启用语音",
                  app.voice.toggle_manual),
+            item(lambda _i: (f"接话测试 · {app.voice.trial_status}（点击取消）"
+                             if app.voice.trial is not None else "测试接话一次（会发给伙伴）"),
+                 app.voice.toggle_trial,
+                 enabled=lambda _i: app.voice.trial is not None or
+                 (app.voice.enabled and not app.paused and bool(app.state.get("enabled")))),
+            pystray.MenuItem(lambda _i: f"上次接话测试 · {app.voice.trial_status}", None, enabled=False,
+                             visible=lambda _i: app.voice.trial is None and bool(app.voice.trial_status)),
             item("声纹设置与本机录音测试", open_voice_setup, visible=not getattr(sys, "frozen", False)),
         ] if app.voice else []),
         item(lambda _i: "恢复截图" if app.paused else f"暂停截图（{app.config['hotkey_pause']}）", app.toggle_pause),

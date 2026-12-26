@@ -77,6 +77,24 @@ def test_pcm_boundaries(rig, lines):
     assert all(len(c.args[0]) % 2 == 0 for c in rig.output.write.call_args_list)
 
 
+def test_only_local_voice_signal_is_attenuated(rig):
+    import struct
+    pytest.importorskip("numpy")
+    rig.cfg["tts"]["playback_gain"] = 0.60
+    raw = struct.pack("<5h", -32768, -1000, 0, 1000, 32767)
+    rig.lines = [packet(raw[:3]), packet(raw[3:], 2)]
+    assert online_tts.OnlineTTS(rig.cfg).play("轻声测试", lambda: True)
+    assert struct.unpack("<5h", rig.audio()) == (-19661, -600, 0, 600, 19660)
+    assert "playback_gain" not in str(rig.calls[0][2]["json"])
+
+
+@pytest.mark.parametrize("level", [0, -0.1, 1.5, float("nan")])
+def test_only_safe_attenuation_allowed(rig, level):
+    rig.cfg["tts"]["playback_gain"] = level
+    with pytest.raises(ValueError):
+        online_tts.OnlineTTS(rig.cfg)
+
+
 @pytest.mark.parametrize("lines", [
     [], [packet(b"", 2)], [packet(b"abc", 2)], [packet(b"ab")], [packet(b"ab", 3), b"data:[DONE]"],
     [b"data: {malformed}"], [b'data: {"data":{"audio":"zz","status":2}}'],

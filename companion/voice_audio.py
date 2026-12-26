@@ -137,10 +137,14 @@ class Speech:
             return None
         # Do not count the VAD's end-of-speech delay against the reply window.
         started = now - (len(data) / RATE + 0.72)
-        window = self.dialog.kind and started <= self.dialog.until
         match = self.guard.match(data)
         if not match.passed:
             return None
+        # A TV presenter may have started this VAD segment. The reply
+        # window is measured from the first verified speaker interval.
+        if match.spans:
+            started += match.spans[0][0] / RATE
+        window = self.dialog.kind and started <= self.dialog.until
         # Only the verified person's speech can supply either the name or
         # the body. Don't let a TV line trigger an unrelated owner reply.
         owner = match.parts(data)[0]
