@@ -420,11 +420,35 @@ class Voice:
             if timing:
                 log.info("语音接话耗时：等回复 %.2fs，说完到首音约 %.2fs", arrival-ack, first-ended)
 
-        played = self.speech.speak(str(event["text"]), active, on_first_audio)
+        def playback_active():
+            if active():
+                return True
+            # Pause writes across a transient fullscreen/menu handoff. Never
+            # resume a stopped session, a locked screen or an excluded app.
+            if self.trial is None and self._brief_transition():
+                for _ in range(30):
+                    if self.stop.wait(.04):
+                        return False
+                    if active():
+                        return True
+                    if not self._brief_transition():
+                        break
+            return False
+
+        played = self.speech.speak(str(event["text"]), playback_active, on_first_audio)
         if first is not None:
             log.info("语音播报%s，首音后 %.2fs", "已完成" if played else "未确认完成", time.monotonic()-first)
         elif not played:
             log.info("语音播报未开始")
+        if not played:
+            if not active():
+                reason = _window_block(self.app, foreground(), desktop=self.manual)
+                if not reason:
+                    reason = "语音连接已断开" if self.online <= time.monotonic() else "语音会话已切换"
+            else:
+                reason = "合成、内容或音频输出未完成"
+            log.info("语音播报停止（%s）", reason)
+            self._notice("回答已收录，播报停止" if self.cfg.get("history_file") else "播报停止")
         return played
 
     def send(self):
@@ -556,7 +580,8 @@ class Voice:
         self.status = "听唤醒词"
         with Microphone(self.cfg) as mic:
             if getattr(self, "_last_ready", None) != epoch:
-                log.info("语音唤醒麦克风已就绪（%s）", "游戏和桌面" if self.manual else "仅游戏")
+                log.info("语音唤醒麦克风已就绪（%s），输入缓冲约 %.0f ms",
+                         "游戏和桌面" if self.manual else "仅游戏", getattr(mic, "input_latency", 0.) * 1000)
                 self._last_ready = epoch
             check = 0
             opening = True
@@ -578,10 +603,13 @@ class Voice:
                     check = now + 0.12
                 samples, lost = mic.read()
                 if lost:
-                    self._notice("麦克风数据中断，请重说")
-                    log.warning("麦克风采样中断，放弃不连续的片段")
-                    self.speech.reset()
-                    continue
+                    # read() already cleared the old filter state. The returned
+                    # block starts after the gap and may contain the next call.
+                    reopen = self.speech.input_gap(time.monotonic())
+                    self._notice("收音中断，等你重新说" if reopen else "收音已恢复，继续听唤醒词")
+                    log.warning("麦克风采样中断（%s），%s", getattr(mic, "loss", "") or "缺帧",
+                                "重新开放接话窗口" if reopen else "继续听唤醒词")
+                    opening = reopen
                 at = time.monotonic()
                 if opening:
                     opening = False
@@ -648,6 +676,8 @@ class Voice:
                         self.muted_since = self.muted_since or time.monotonic()
                         self.drop_before = time.monotonic()
                     elif engaged and self.trial is None:
+                        log.info("语音监听暂停（%s）", _window_block(self.app, foreground(), desktop=self.manual)
+                                 or ("桌面监听暂停" if self.manual else "离开游戏"))
                         self.invalidate()
                         if self.speech:
                             self.speech.reset()

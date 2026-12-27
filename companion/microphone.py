@@ -26,6 +26,8 @@ class Microphone:
         self.channel = None
         self.power = np.zeros(self.channels)
         self.drops = 0
+        self.loss = ""
+        self.input_latency = max(.08, float(device.get("default_high_input_latency") or 0.))
         self._reported = 0
         self.queue = queue.Queue(maxsize=2048)
         self._captured = self._consumed = self._discarded = 0  # native input frames
@@ -56,6 +58,7 @@ class Microphone:
             except queue.Empty:
                 break
             self.drops += 1
+            self.loss = "输入队列积压"
         self.queue.put_nowait((samples.copy(), bool(status.input_overflow), at, through))
         self._captured = through
 
@@ -89,10 +92,16 @@ class Microphone:
                 self._uninit = pythoncom.CoUninitialize
         self.stream = None
         try:
-            self.stream = sd.InputStream(device=self.index, samplerate=self.rate,
-                                         channels=self.channels, dtype="float32", blocksize=0,
-                                         latency="high", callback=self._callback)
+            # On some WASAPI drivers even "high" is just 10 ms. Leave room
+            # for the native recognizer and games to run between callbacks.
+            args = dict(device=self.index, samplerate=self.rate, channels=self.channels,
+                        dtype="float32", blocksize=0, callback=self._callback)
+            try:
+                self.stream = sd.InputStream(**args, latency=self.input_latency)
+            except sd.PortAudioError:
+                self.stream = sd.InputStream(**args, latency="high")
             self.stream.start()
+            self.input_latency = float(self.stream.latency)
         except BaseException:
             self.__exit__(None, None, None)
             raise
@@ -124,6 +133,7 @@ class Microphone:
             self._discontinuity()
         elif self._frame_end is not None and time.monotonic() - self._frame_end > _MAX_BACKLOG:
             self.drops += 1
+            self.loss = "长时间未处理采样"
             self._discontinuity()
         gap_seen = False
         while len(self.buffer) < BLOCK:
@@ -137,6 +147,7 @@ class Microphone:
             if overflow or stale or (self._frame_end is not None
                                      and at - self._frame_end - len(frame) / self.rate > 1.5):
                 self.drops += 1
+                self.loss = "设备缓冲溢出" if overflow else ("过期采样" if stale else "设备回调中断")
                 gap = True
             if gap:
                 self._discontinuity()

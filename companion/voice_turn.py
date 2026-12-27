@@ -16,6 +16,27 @@ def interjection(text):
     return bool(_CALL_FILLER.fullmatch("".join(ch for ch in text if ch not in _PUNCT)))
 
 
+_DIRECT_NAME = r"[小晓肖笑筱孝][祥翔]"
+_NAME_SOUND = r"[小晓肖笑筱孝][祥翔详湘香想响向巷象像项享箱]"
+_LEADING_CALLS = re.compile(rf"^(?:{_DIRECT_NAME}[{re.escape(_PUNCT)}]*){{2,}}")
+
+
+def bare_call(text):
+    """Recognize repeated calls even if the recognizer did not insert spaces.
+
+    A similar-sounding isolated name can get local attention only. Do not
+    rewrite a noun in a longer sentence, a quotation, or an approval.
+    """
+    compact = "".join(c for c in text if c not in _PUNCT)
+    compact = re.sub(r"^[哦噢喔嗯唔啊呀嗨呃额哎诶欸唉喂嘿]+", "", compact)
+    compact = compact.rstrip("啊呀哎诶喂")
+    if re.fullmatch(rf"(?:{_DIRECT_NAME})+", compact):
+        return "direct"
+    if re.fullmatch(rf"(?:{_NAME_SOUND})+", compact):
+        return "sound"
+    return ""
+
+
 _CANDIDATE = re.compile(r"[小晓肖笑筱孝][祥翔详湘香想响向]|小[西希曦夕溪熙强]|xiaogg", re.I)
 _REQUEST = re.compile(
     r"^(?:你|您|帮|麻烦|看[看一下]|我[想要在刚今这还现]|给我|再[来说明]|先|还在|在吗|在不在|能|"
@@ -44,6 +65,9 @@ class Address:
 
 def address(text, *, acoustic=False):
     """Find a direct address, never merely a name occurring in narration."""
+    repeat = _LEADING_CALLS.match(text)
+    if repeat:
+        return Address("", text[repeat.end():], "小祥", True, True)
     for m in _CANDIDATE.finditer(text):
         before, after = text[:m.start()], text[m.end():]
         left, right = before.rstrip(_PUNCT), after.lstrip(_PUNCT)

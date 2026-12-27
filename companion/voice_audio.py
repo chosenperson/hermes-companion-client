@@ -4,10 +4,10 @@ from __future__ import annotations
 import logging
 import re
 import time
-from collections import deque
+from collections import Counter, deque
 from pathlib import Path
 
-from .voice_turn import TurnBuffer, address, interjection, missing_address, safe_piece
+from .voice_turn import TurnBuffer, address, bare_call, interjection, missing_address, safe_piece
 
 RATE = 16000
 BLOCK = 512
@@ -240,13 +240,29 @@ class Speech:
         self.dialog.reset()
         self.reset_audio()
 
+    def input_gap(self, now):
+        """Do not join two sides of a drop. Preserve a verified listening window."""
+        resume = self.dialog.kind if self.dialog.pending or now <= self.dialog.until else ""
+        if self._previewed and not resume:
+            resume = "wake"
+        self.reset()
+        if resume:
+            self.dialog.kind = resume
+            self.dialog.until = now + self.dialog.seconds
+        return bool(resume)
+
     def reset_audio(self):
+        from .voice_wake import WakeTracker
         from .voice_window import VoiceWindow
 
         self.vad.reset()
         self._window = (VoiceWindow(self.dialog.buffer.lookback)
                         if self.dialog.buffer and getattr(self, "rescue_vad", None) else None)
         self._tail_at = None
+        if not hasattr(self, "_counts"):
+            self._counts = Counter()
+            self._report_at = time.monotonic() + 60.
+        self._tracker_after = 0
         if self._window:
             self.rescue_vad.reset()
         self._raw = deque(maxlen=18 * RATE // BLOCK)
@@ -257,19 +273,75 @@ class Speech:
         self.notice = ""
         self.wake_signal = False
         self._previewed = False
+        self._local_cue = False
         self._hit_sample = None
+        detector = getattr(self, "preview_kws", None)
+        self._tracker = WakeTracker(detector) if detector is not None else None
+        self._retry_from = 0
+        self._stream_after = 0
         self._word_times = ()
         self._streams = None
         self.last_end = None
 
-    def _preview(self):
+    def _listen_for_body(self, now, ended):
+        """This cue alone may not send text. A fresh utterance must pass verification."""
+        if self.dialog.buffer:
+            self.dialog.buffer.clear()
+        if self._window:
+            self._window.clear()
+        self.dialog.kind = "wake"
+        self.dialog.until = now + self.dialog.seconds
+        self.dialog.name_ended = ended
+        if self.dialog.cue_at:
+            # Recognition may complete after the user heard the beep.
+            self.dialog.cued(self.dialog.cue_at)
+        self.notice = "听到称呼，等你接着说"
+
+    def _candidate(self, hit, now, speaking):
+        """A local beep and permission to use the recognized sentence are separate."""
+        import numpy as np
+        if self._previewed:
+            return
+        if self._tracker is None:
+            clip = np.concatenate(self._raw)
+        else:
+            clip = self._tracker.nearby(hit, self._count)
+            if clip is None:
+                return
+        check = self.guard.match(clip)
+        self._counts["candidate"] += 1
+        single = check.speakers == 1 and not check.mixed
+        verified = single and check.passed
+        # A brief call has less speaker evidence than a full sentence. At
+        # this boundary only the local acknowledgement is permitted.
+        tentative = single and check.reason == "different" and check.score >= .40
+        log = logging.getLogger("companion")
+        if not (verified or tentative):
+            log.info("唤醒候选：短段未通过，%.2fs，声纹 %.2f，人数 %d，继续监听",
+                     len(clip) / RATE, check.score, check.speakers)
+            return
+        self._hit_sample = hit if verified and speaking else None
+        self._previewed = speaking
+        self._local_cue = tentative and speaking
+        self.wake_signal = True
+        self._counts["cue"] += 1
+        if not speaking:
+            self._listen_for_body(now, now)
+        self.notice = "听到称呼，等你接着说"
+        log.info("唤醒候选：%s，%.2fs，声纹 %.2f，人声检测 %s",
+                 "局部通过" if verified else "仅本机提示", len(clip) / RATE, check.score, speaking)
+
+    def _preview(self, now=None):
         """Keep the keyword position for this VAD segment, independent of final ASR."""
         import numpy as np
         kws = self.preview_kws
+        if self._count < self._stream_after or self._previewed:
+            return
         if self._streams is None:
             first = np.concatenate(self._raw)
+            if self._retry_from:
+                first = first[-max(1, self._count - self._retry_from):]
             self._stream_base = self._count - len(first)
-            self._onset_limit = len(first) / RATE + .04
             self._streams = []
             # Offset by half an encoder chunk to catch calls split at a block boundary.
             for lead in (0, 5 * BLOCK):
@@ -288,18 +360,13 @@ class Speech:
                 if not result.keyword or not len(result.timestamps):
                     continue
                 onset = result.timestamps[0] - lead / RATE
-                self._hit_sample = self._stream_base + round(onset * RATE)
-                self._streams = []
-                part = np.concatenate(self._raw)
-                check = self.guard.match(part)
-                if check.passed and check.speakers == 1 and not check.mixed:
-                    if onset > self._onset_limit:
-                        # For a mid-sentence call check the preceding words
-                        # before playing a cue. Defer uncertain cases.
-                        partial = address(self.transcribe(part))
-                        if not partial or not partial.strong:
-                            return
-                    self._previewed = self.wake_signal = True
+                hit = self._stream_base + round(onset * RATE)
+                # A failed match used to leave an empty stream list for the
+                # remainder of the VAD segment. Keep listening for each call.
+                self._streams = None
+                self._retry_from = max(hit + round(.30 * RATE), self._count - 12 * BLOCK)
+                self._stream_after = self._count + 3 * BLOCK
+                self._candidate(hit, time.monotonic() if now is None else now, True)
                 return
 
     def keyword(self, samples, lead=9600):
@@ -391,7 +458,18 @@ class Speech:
         self.recovered_now = False
         if self._short and (now > self.dialog.until + 2 or not self.dialog.kind):
             self._short = None
+        raw = samples
         if len(samples):
+            self._counts["samples"] += len(samples)
+            if now >= self._report_at:
+                c = self._counts
+                logging.getLogger("companion").info(
+                    "收音汇总：采样 %.1fs，人声 %d 段，本人 %d，声纹未通过 %d，混音或不清 %d，"
+                    "关键词候选 %d，实时提示 %d，断句提示 %d",
+                    c["samples"] / RATE, c["segments"], c["verified"], c["other"], c["unclear"],
+                    c["candidate"], c["cue"], c["late"])
+                c.clear()
+                self._report_at = now + 60.
             self._raw.append(samples)
             self._count += len(samples)
             if self._window:
@@ -402,6 +480,21 @@ class Speech:
             # Some continuous audio has no gap even after the VAD shortens
             # its silence requirement. End the local analysis chunk only.
             self.vad.flush()
+        # Wake spotting also runs on quiet input. VAD still owns utterance
+        # boundaries, but no longer has to open first for a name to be heard.
+        listening = not self.dialog.pending and now > self.dialog.until and not self._previewed
+        if self._tracker and len(raw) and self._count >= self._tracker_after:
+            if listening:
+                try:
+                    hit = self._tracker.step(raw, samples, self._count)
+                    if hit is not None:
+                        self._candidate(hit, now, not self.vad.empty() or self.vad.is_speech_detected())
+                except Exception as exc:
+                    self._tracker.reset()
+                    self._tracker_after = self._count + 5 * RATE
+                    logging.getLogger("companion").warning("连续唤醒重置：%s", type(exc).__name__)
+            elif self._tracker.frames:
+                self._tracker.reset()
         if self.vad.empty():
             speaking = self.vad.is_speech_detected()
             if self._window and speaking:
@@ -409,10 +502,11 @@ class Speech:
             if (speaking and getattr(self, "preview_kws", None) is not None
                     and not self.dialog.pending and now > self.dialog.until and self._raw):
                 try:
-                    self._preview()
-                except Exception:
-                    self.preview_kws = None
-                    logging.getLogger("companion").warning("改在断句后提示唤醒")
+                    self._preview(now)
+                except Exception as exc:
+                    self._streams = None
+                    self._stream_after = self._count + RATE
+                    logging.getLogger("companion").warning("短句唤醒重置：%s", type(exc).__name__)
             if len(self._raw) > 20 and not speaking:
                 while len(self._raw) > 20:
                     self._raw.popleft()
@@ -433,10 +527,14 @@ class Speech:
         offset = getattr(segment, "start", None)
         self.vad.pop()
         self._streams = None
+        self._retry_from = self._stream_after = 0
         if self._window and offset is not None:
             self._window.cover(offset - 4 * BLOCK, offset + len(data) + 5 * BLOCK)
         if not 0.18 * RATE <= len(data) <= 16 * RATE:
+            if self._previewed and not self.dialog.pending:
+                self._listen_for_body(now, now)
             self._previewed = False
+            self._local_cue = False
             self._hit_sample = None
             if self._window:
                 self._window.finish()
@@ -472,7 +570,9 @@ class Speech:
         if (not self._previewed and not listening and
                 (answer or self.dialog.pending or self.dialog.name_ended is not None)):
             self.wake_signal = True
+            self._counts["late"] += 1
         self._previewed = False
+        self._local_cue = False
         self._hit_sample = None
         return answer
 
@@ -492,16 +592,25 @@ class Speech:
                     match, data, pre = combined, joined, 0
             if not match.passed:
                 self._short = (self.dialog.until, now, data)
+        self._counts["segments"] += 1
+        self._counts["verified" if match.passed else
+                     "other" if match.reason == "different" and not match.mixed else "unclear"] += 1
         if not match.passed:
             if self._previewed and not self.dialog.pending:
-                # A clean, owner-verified opening earned the cue. If the full
-                # segment fails, never decode it or submit the previous context
-                # on its own. Leave a chance for a fresh verified continuation.
-                self.dialog.kind, self.dialog.until = "wake", now + self.dialog.seconds
-                self.dialog.name_ended = now if ended is None else ended
+                # A cue does not authorize the segment or the previous context.
+                # Leave a chance for a fresh verified continuation.
+                self._listen_for_body(now, now if ended is None else ended)
                 self.feedback = "听到称呼，后续声音不清，等你接着说"
                 self.notice = self.feedback
                 logging.getLogger("companion").info("唤醒后未分出清晰本人声音，等待接话")
+                return None
+            if (not self.dialog.kind and match.reason == "different" and not match.mixed
+                    and match.speakers == 1 and match.score >= .40 and len(data) <= 2.1 * RATE
+                    and (self.keyword(data) or self.keyword(data, lead=6400))):
+                # Recheck the sound of the name after a short utterance ends.
+                # The borderline segment itself is never transcribed or sent.
+                self._listen_for_body(now, now if ended is None else ended)
+                logging.getLogger("companion").info("短呼叫命中关键词，声纹 %.2f，仅本机回应", match.score)
                 return None
             if len(data) < .60 * RATE:
                 self.feedback = "人声太短"
@@ -537,6 +646,16 @@ class Speech:
             hit = now - (self._count - self._hit_sample) / RATE
             if self._previewed or started - .25 <= hit <= (now if ended is None else ended):
                 heard_at = max(started, min(hit, now if ended is None else ended))
+        name = bare_call(text)
+        if name == "direct" or (name == "sound" and (heard_at is not None or window == "wake")):
+            text = "小祥"
+            words = ()
+        elif name == "sound" and not window and not match.mixed and match.speakers == 1:
+            # Only a standalone name, never a mention in a sentence. No
+            # preceding text can ride on a phonetic match alone.
+            self._listen_for_body(now, now if ended is None else ended)
+            logging.getLogger("companion").info("声纹通过，独立近音称呼，仅本机回应")
+            return None
         if (heard_at is not None and len(data) <= 1.85 * RATE
                 and text.strip(TRIM) in {"小", "晓", "肖", "笑", "筱", "孝", "x", "X"}):
             text = "小祥"
@@ -553,6 +672,15 @@ class Speech:
         # confirmation in the verified owner's audio.
         triggered = bool(call) and (heard_at is not None or call.strong or (window and call.in_reply) or any(
             self.keyword(part) or self.keyword(part, lead=6400) for part in match.parts(data)))
+        if (self._local_cue and not window and not triggered and not call
+                and missing_address(text) and re.sub(r"\W+", "", text) not in CANCEL
+                and (not text or safe_piece(text))):
+            if match.speakers == 1 and not match.mixed and self.keyword(data):
+                # Both identity and the name now passed on the full utterance.
+                heard_at = started
+            else:
+                self._listen_for_body(now, now if ended is None else ended)
+                return None
         if self._window and not window and (triggered or (heard_at is not None and missing_address(text))):
             when = heard_at if heard_at is not None else started
             if heard_at is None and call and call.before and ended is not None:
