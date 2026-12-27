@@ -1,8 +1,10 @@
 """Optional, text-only voice transport for the desktop companion."""
 from __future__ import annotations
 
+from contextlib import ExitStack, contextmanager
 import logging
 import queue
+import sys
 import threading
 import time
 from time import strftime
@@ -123,6 +125,11 @@ class Voice:
         self.incoming = queue.Queue(maxsize=6)
         self.outgoing = queue.Queue(maxsize=1)
         self.speech = None
+        self.capture = None
+        self.capture_retry_at = 0.
+        self.report_input_at = 0.
+        self.longest_callback = 0.
+        self.longest_delay = 0.
         self.stop = app._stop
         self.trial = None
         self.trial_status = ""
@@ -300,10 +307,34 @@ class Voice:
 
     def _receive(self, epoch):
         cursor = ""
+        last_ok = 0.
         try:
             link = Link(self.app.config)
             while epoch == self.generation and (self.eligible() or self._brief_transition()):
-                data = link.poll(cursor)
+                try:
+                    data = link.poll(cursor)
+                except (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError) as exc:
+                    # Keep the same authenticated cursor for one GET retry.
+                    # The gateway retains this listener for 40 s. Never renew
+                    # from an error or repeat a POST, even if delivery is unknown.
+                    until = last_ok + 39.
+                    if (not cursor or isinstance(exc, requests.exceptions.SSLError)
+                            or time.monotonic() >= until or not self.eligible() or epoch != self.generation):
+                        raise
+                    self.online = until
+                    log.info("语音接收短暂中断（%s），保留收音并重试接收", type(exc).__name__)
+                    if self.stop.wait(.2) or epoch != self.generation or not self.eligible():
+                        return
+                    link.http.close()
+                    link = Link(self.app.config)
+                    data = link.poll(cursor)
+                    if (time.monotonic() >= until or
+                            data["cursor"].partition(":")[0] != cursor.partition(":")[0]):
+                        if epoch == self.generation:
+                            self.invalidate()
+                        return
+                    if data.get("enabled") and epoch == self.generation:
+                        log.info("语音接收已在原订阅恢复")
                 audible = self.eligible()
                 if epoch != self.generation or not (audible or self._brief_transition()):
                     return
@@ -312,7 +343,8 @@ class Voice:
                     self.invalidate()
                     return
                 cursor = data["cursor"]
-                self.online = time.monotonic() + 27
+                last_ok = time.monotonic()
+                self.online = last_ok + 27
                 if not audible or self.muted_since:
                     continue  # Advance the cursor without replay across a blocked window.
                 for event in data.get("messages", []):
@@ -569,19 +601,41 @@ class Voice:
                 return "已接上" if self._play_reply(reply, time.monotonic(), active, turn) else "已收到，播放中断"
         return "已提交，未播到回复"
 
-    def listen(self, epoch):
+    @contextmanager
+    def _input(self):
         from .microphone import Microphone
+        isolated = (sys.platform == "win32" and not getattr(sys, "frozen", False)
+                    and self.cfg.get("input_device") and self.cfg.get("isolated_input", True)
+                    and time.monotonic() >= self.capture_retry_at)
+        with ExitStack() as stack:
+            mic = None
+            if isolated:
+                try:
+                    if self.capture is None:
+                        from .voice_input import CaptureWorker
+                        self.capture = CaptureWorker(self.cfg)
+                    mic = stack.enter_context(self.capture)
+                except Exception as exc:
+                    if self.capture is not None:
+                        self.capture.shutdown()
+                    self.capture_retry_at = time.monotonic() + 30
+                    log.warning("独立收音不可用，恢复同一设备直接收音：%s", type(exc).__name__)
+            if mic is None:
+                mic = stack.enter_context(Microphone(self.cfg))
+            yield mic
 
+    def listen(self, epoch):
         if not self.speech.guard.ready():
             self.status = "等待录入声纹，仅播报"
             self.speech.reset()
             self.stop.wait(0.25)
             return
         self.status = "听唤醒词"
-        with Microphone(self.cfg) as mic:
+        with self._input() as mic:
             if getattr(self, "_last_ready", None) != epoch:
-                log.info("语音唤醒麦克风已就绪（%s），输入缓冲约 %.0f ms",
-                         "游戏和桌面" if self.manual else "仅游戏", getattr(mic, "input_latency", 0.) * 1000)
+                log.info("语音唤醒麦克风已就绪（%s），%s收音，输入缓冲约 %.0f ms",
+                         "游戏和桌面" if self.manual else "仅游戏", "独立" if mic is self.capture else "直接",
+                         getattr(mic, "input_latency", 0.) * 1000)
                 self._last_ready = epoch
             check = 0
             opening = True
@@ -611,6 +665,15 @@ class Voice:
                                 "重新开放接话窗口" if reopen else "继续听唤醒词")
                     opening = reopen
                 at = time.monotonic()
+                if mic is self.capture:
+                    self.longest_callback = max(self.longest_callback, mic.longest_gap)
+                    self.longest_delay = max(self.longest_delay, at - mic.block_end)
+                    if at >= self.report_input_at:
+                        if self.report_input_at:
+                            log.info("独立收音：最长回调间隔 %.0f ms，最长读取延迟 %.0f ms",
+                                     1000 * self.longest_callback, 1000 * self.longest_delay)
+                        self.report_input_at = at + 60.
+                        self.longest_callback = self.longest_delay = 0.
                 if opening:
                     opening = False
                     self._ready(active, at)
@@ -713,4 +776,11 @@ class Voice:
                 log.warning("本机语音异常：%s", type(exc).__name__)
                 if self.speech:
                     self.speech.reset()
-                self.stop.wait(4)
+                if self.capture and isinstance(exc, (EOFError, TimeoutError, ConnectionError)):
+                    self.capture.shutdown()
+                    self._last_ready = None
+                    self.stop.wait(.4)
+                else:
+                    self.stop.wait(4)
+        if self.capture:
+            self.capture.shutdown()

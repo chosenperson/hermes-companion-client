@@ -27,6 +27,8 @@ class Microphone:
         self.power = np.zeros(self.channels)
         self.drops = 0
         self.loss = ""
+        self.longest_gap = 0.
+        self._callback_at = None
         self.input_latency = max(.08, float(device.get("default_high_input_latency") or 0.))
         self._reported = 0
         self.queue = queue.Queue(maxsize=2048)
@@ -40,6 +42,9 @@ class Microphone:
 
     def _callback(self, samples, frames, clock, status):
         at = time.monotonic()
+        if self._callback_at is not None:
+            self.longest_gap = max(self.longest_gap, at - self._callback_at)
+        self._callback_at = at
         # PortAudio's time origin can differ from monotonic(). Only use the
         # relative age of the last sample when both device clocks are valid.
         adc = getattr(clock, "inputBufferAdcTime", 0.)
@@ -112,6 +117,13 @@ class Microphone:
             if self.stream is not None:
                 self.stream.close()
         finally:
+            self.stream = None
+            self.buffer = np.empty(0, np.float32)
+            while not self.queue.empty():
+                try:
+                    self.queue.get_nowait()
+                except queue.Empty:
+                    break
             if self._uninit:
                 self._uninit()
                 self._uninit = None
